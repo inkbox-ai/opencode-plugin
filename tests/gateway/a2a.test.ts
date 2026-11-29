@@ -1771,6 +1771,45 @@ describe("createA2AHandler", () => {
     await handler.close();
   });
 
+  it("stops retrying the generic fail reply when the gateway closes during the wait", async () => {
+    vi.useFakeTimers();
+    const state = createStateStore(
+      `${process.env.TMPDIR ?? "/tmp"}/opencode-a2a-${crypto.randomUUID()}`,
+    );
+    let failAttempts = 0;
+    const a2aReply = vi.fn(async (_taskId: string, payload: any) => {
+      if (payload.intent !== "fail") return { state: "working" };
+      failAttempts++;
+      throw new Error("network down");
+    });
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const handler = createA2AHandler({
+      inkbox: {
+        getIdentity: vi.fn(async () => ({
+          id: "identity-1",
+          a2aTask: vi.fn(async () => taskSnapshot()),
+          a2aReply,
+        })),
+        getClient: vi.fn(),
+      } as any,
+      sessions: {
+        runA2A: failingA2ARun(state, { markFailed: true, error: "OpenCode turn failed" }),
+        abortA2A: vi.fn(async () => true),
+      } as any,
+      state,
+      logger,
+    });
+
+    await handler.handle(event());
+    await vi.waitFor(() =>
+      expect(logger.warn).toHaveBeenCalledWith("a2a.fail_reply_retry", expect.anything()),
+    );
+    await handler.close();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(failAttempts).toBe(1);
+    expect((state.read().a2aTasks as any)["task-1:message-1"].state).not.toBe("finalized");
+  });
+
   it("does not fail the task for a failed turn left by an earlier run", async () => {
     const state = createStateStore(
       `${process.env.TMPDIR ?? "/tmp"}/opencode-a2a-${crypto.randomUUID()}`,

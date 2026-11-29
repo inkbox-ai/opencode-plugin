@@ -797,6 +797,7 @@ export function createA2AHandler(deps: {
               if (closing || settlingTasks.has(taskId)) throw error;
               deps.logger.warn("a2a.fail_reply_retry", { taskId, error: String(error) });
               await waitForRetry(taskId, RETRY_MS);
+              if (closing || settlingTasks.has(taskId)) throw error;
             }
           }
         } catch (error) {
