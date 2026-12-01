@@ -560,6 +560,9 @@ The contract tests under `tests/contract/` pin the opencode plugin API surface
 this package depends on; CI runs them against `@opencode-ai/plugin@latest`
 twice daily to catch upstream drift.
 
+When a PR bumps the package version, prefix its title with the new semantic version
+in backticks, followed by a colon and space: `` `0.0.0`: PR title ``.
+
 Inbound delivery (email/texts arriving as opencode sessions) is being
 validated for a future release — see `docs/gateway-spike.md` for the current
 findings.
