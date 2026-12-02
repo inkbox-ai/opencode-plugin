@@ -35,10 +35,14 @@ export function projectHistory(messages: SessionMessageInfo[], sessionID: string
   let ambiguous = false;
   let inputs: string[] = [];
   let canStart = true;
+  let lastError: unknown;
   const producers = new Map<string, string>();
   const projected = messages.flatMap((message): any[] => {
     if (message.type === "idle") {
       const failed = message.outcome !== "succeeded" ? inputs : [];
+      // Carry the run's provider error, so its status and code still classify the failure.
+      const error = lastError ?? { message: `OpenCode session ${message.outcome}.` };
+      lastError = undefined;
       canStart = true;
       parentID = undefined;
       inputs = [];
@@ -50,7 +54,7 @@ export function projectHistory(messages: SessionMessageInfo[], sessionID: string
           role: "assistant",
           parentID: input,
           finish: "error",
-          error: { message: `OpenCode session ${message.outcome}.` },
+          error,
         },
         parts: [],
       }));
@@ -94,6 +98,7 @@ export function projectHistory(messages: SessionMessageInfo[], sessionID: string
       }
     }
     if (message.type !== "assistant") return [];
+    if ((message as any).error) lastError = (message as any).error;
     const parts = message.content.map((part): any => {
       if (part.type !== "tool") return part;
       const state = part.state as any;

@@ -139,7 +139,8 @@ export class DeliveryWork {
       this.base.update({ deliveryWork: current });
     } catch {
       const current = this.receipts();
-      current[id]!.failed = true;
+      // A classified refusal captured inside the route keeps its code instead.
+      if (!current[id]!.failureCode) current[id]!.failed = true;
       this.base.update({ deliveryWork: current });
       throw new Error("Delivery routing did not settle.");
     } finally {
@@ -165,7 +166,7 @@ export class DeliveryWork {
     if (receipt.quarantined) return "failed";
     if (this.active.has(id)) return "pending";
     // A route that rejected with a classified refusal still settles with its code.
-    if (!receipt.failureCode && (receipt.failed || !receipt.routed)) return "uncertain";
+    if (receipt.failed || (!receipt.routed && !receipt.failureCode)) return "uncertain";
     if ((receipt.outstanding ?? 0) > 0 && receipt.epoch !== this.epoch) return "uncertain";
     let pending = (receipt.outstanding ?? 0) > 0;
     if (receipt.hostedCall) {
@@ -181,12 +182,7 @@ export class DeliveryWork {
       const turn = turns[id];
       if (!turn || turn.uncertainStage) return "uncertain";
       if (turn.state === "failed") {
-        if (
-          !failedTurn ||
-          ((failedTurn.failureCode ?? receipt.failureCode) &&
-            !(turn.failureCode ?? receipt.failureCode))
-        )
-          failedTurn = turn;
+        if (!failedTurn || (failedTurn.failureCode && !turn.failureCode)) failedTurn = turn;
       } else if (
         !["delivered", "interrupted", "context_only"].includes(turn.state) &&
         !(turn.state === "completed" && !turn.deliver)
@@ -194,7 +190,7 @@ export class DeliveryWork {
         pending = true;
     }
     if (pending) return "pending";
-    if (failedTurn) return failure(failedTurn.failureCode ?? receipt.failureCode);
+    if (failedTurn) return failure(failedTurn.failureCode);
     return receipt.failureCode ? failure(receipt.failureCode) : "completed";
   }
   quarantine(id: string): void {

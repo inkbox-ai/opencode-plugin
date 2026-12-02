@@ -250,6 +250,34 @@ it("settles a delivery whose route rejected with a classified refusal", async ()
   expect(outcome).not.toBe("completed");
   expect(work.status("email")).toEqual({ state: "failed", code: "model_quota_exceeded" });
 });
+it("does not stamp a captured refusal's code onto an unclassified failed turn", async () => {
+  const { work } = setup();
+  await work.dispatch("event", async () => {
+    await work
+      .track(async () => {
+        throw new ModelTurnError("refused", "model_quota_exceeded");
+      })
+      .catch(() => {});
+    work.state.saveTurn(turn("unclassified"));
+    work.state.updateTurn("unclassified", { state: "failed" });
+    return true;
+  });
+  expect(work.status("event")).toBe("failed");
+});
+it("settles a route that failed on a captured refusal with its code", async () => {
+  const { work } = setup();
+  await work
+    .dispatch("event", async () => {
+      await work
+        .track(async () => {
+          throw new ModelTurnError("refused", "model_quota_exceeded");
+        })
+        .catch(() => {});
+      return false;
+    })
+    .catch(() => {});
+  expect(work.status("event")).toEqual({ state: "failed", code: "model_quota_exceeded" });
+});
 it("expires settled classified failures like completions", async () => {
   const { work, store } = setup();
   const records = Object.fromEntries(

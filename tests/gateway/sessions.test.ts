@@ -29,6 +29,18 @@ import { VoiceNoteInbox } from "../../src/voice-notes.js";
 import { prepareWhatsApp, reserveWhatsAppIngress } from "../../src/whatsapp-native.js";
 import fixture from "../fixtures/companion-v1.json" with { type: "json" };
 
+const terminalReply = vi.hoisted(() => ({
+  state: undefined as "accepted" | "uncertain" | undefined,
+}));
+vi.mock("../../src/terminal-reply.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/terminal-reply.js")>();
+  return {
+    ...actual,
+    replyState: (...args: Parameters<typeof actual.replyState>) =>
+      terminalReply.state ? Promise.resolve(terminalReply.state) : actual.replyState(...args),
+  };
+});
+
 const tmpDirs: string[] = [];
 
 afterEach(() => {
@@ -1488,6 +1500,39 @@ describe("capture turns", () => {
       vi.useRealTimers();
     }
   });
+
+  it.each(["accepted", "uncertain"] as const)(
+    "lets a %s reply decide a turn the provider then refused",
+    async (reply) => {
+      vi.useFakeTimers();
+      terminalReply.state = reply;
+      const d = makeManager();
+      try {
+        const submit = d.opencode.session.promptAsync.getMockImplementation()!;
+        d.opencode.session.promptAsync.mockImplementation(async (o: any) => {
+          const result = await submit(o);
+          d.messages.get(o.path.id)!.at(-1).info.error = {
+            name: "APIError",
+            data: { message: "quota", statusCode: 429, responseBody: "insufficient_quota" },
+          };
+          return result;
+        });
+        const outcome = d.mgr.runInbound("inbound:payments", "event", "delivery-1").catch((e) => e);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(await outcome).not.toBeInstanceOf(ModelTurnError);
+        const turn = d.state
+          .listTurns()
+          .find((candidate) => candidate.inboundDeliveryId === "delivery-1");
+        expect(turn?.failureCode).toBeUndefined();
+        if (reply === "accepted") expect(turn?.state).not.toBe("failed");
+        else expect(turn).toMatchObject({ state: "failed", uncertainStage: "delivery" });
+      } finally {
+        terminalReply.state = undefined;
+        await d.mgr.close();
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it("runs an inbound turn once per delivery and rejoins it after a restart", async () => {
     const d = makeManager();

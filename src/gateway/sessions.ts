@@ -1314,6 +1314,20 @@ export function createSessionManager(
       // A classified provider refusal settles the turn as failed, Companion included: a retry would
       // only re-read the same errored session.
       const failureCode = err instanceof ModelTurnError ? err.code : undefined;
+      // A reply the agent already sent, or may have sent, decides the outcome, not the refusal.
+      if (failureCode && !closing && !leaseLost && latest?.state === "submitted") {
+        try {
+          if ((await replyState(deps.inkbox, latest, dirname(deps.state.filePath))) !== "none") {
+            await finish(latest, SILENT);
+            return;
+          }
+        } catch (error) {
+          deps.logger.warn("turn.reply_check_failed", {
+            chatKey: turn.chatKey,
+            error: String(error),
+          });
+        }
+      }
       if (
         !closing &&
         !leaseLost &&
