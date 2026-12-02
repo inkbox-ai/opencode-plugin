@@ -21,7 +21,7 @@ export XDG_CACHE_HOME="$SMOKE_STATE_DIR/xdg-cache"
 export XDG_STATE_HOME="$SMOKE_STATE_DIR/xdg-state"
 MARKER="$WORKDIR/loaded.json"
 cleanup() {
-  kill "${MOCK_PID:-}" "${SERVE_PID:-}" 2>/dev/null || true
+  kill "${LOAD_PID:-}" "${MOCK_PID:-}" "${SERVE_PID:-}" 2>/dev/null || true
   # A host that ignores SIGTERM must not hang the job.
   for _ in $(seq 1 20); do
     kill -0 "${MOCK_PID:-}" 2>/dev/null || kill -0 "${SERVE_PID:-}" 2>/dev/null || break
@@ -126,21 +126,52 @@ EOF
 node "$ROOT/tests/live/mock-openai.mjs" "$MODEL_PORT" >"$WORKDIR/model.log" 2>&1 &
 MOCK_PID=$!
 
+# A cold host installs its own plugin package into the config and project
+# directories before it loads any plugin, which can take minutes on some
+# runners. Seed it so the wait below measures this plugin's load.
+HOST_VERSION="$(opencode --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
+SEED_DIR="$(mktemp -d)"
+printf '{\n  "dependencies": {\n    "@opencode-ai/plugin": "%s"\n  }\n}\n' "$HOST_VERSION" >"$SEED_DIR/package.json"
+if [ -n "$HOST_VERSION" ] && (cd "$SEED_DIR" && npm install --silent --no-audit --no-fund >/dev/null 2>&1); then
+  for dir in "$XDG_CONFIG_HOME/opencode" "$WORKDIR/.opencode"; do
+    mkdir -p "$dir" && cp -a "$SEED_DIR/." "$dir/"
+  done
+  echo "==> seeded host plugin package $HOST_VERSION"
+else
+  echo "==> host plugin package not seeded; the host installs it on first load"
+fi
+rm -rf "$SEED_DIR"
+
 echo "==> starting opencode serve on port $PORT"
 opencode serve --port "$PORT" >"$WORKDIR/serve.log" 2>&1 &
 SERVE_PID=$!
-sleep 2
-# Plugin loading is lazy — the first project-scoped API request triggers it.
-curl -s -m 30 "http://127.0.0.1:$PORT/session?directory=$WORKDIR" >/dev/null || true
-
-# A cold host installs the plugin's dependencies on its first load.
-for _ in $(seq 1 180); do
-  [ -f "$MARKER" ] && break
+STARTED=$SECONDS
+host_alive() {
   kill -0 "$SERVE_PID" 2>/dev/null || { echo "FAIL: opencode serve exited early"; cat "$WORKDIR/serve.log"; exit 1; }
+}
+# The whole wait is capped; the plugin gets its own budget once the host listens.
+TOTAL_SECONDS=360
+LOAD_SECONDS=240
+until (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; do
+  host_alive
+  [ $((SECONDS - STARTED)) -lt 60 ] || { echo "FAIL: opencode serve did not listen within 60s"; cat "$WORKDIR/serve.log"; exit 1; }
   sleep 1
 done
-
-[ -f "$MARKER" ] || { echo "FAIL: plugin never loaded (no marker after 180s)"; cat "$WORKDIR/serve.log"; exit 1; }
+# Plugin loading is lazy; the first project-scoped request triggers it and may
+# block until loading finishes, so it runs in the background.
+curl -s -m "$TOTAL_SECONDS" "http://127.0.0.1:$PORT/session?directory=$WORKDIR" >/dev/null 2>&1 &
+LOAD_PID=$!
+LISTENING=$SECONDS
+until [ -f "$MARKER" ]; do
+  host_alive
+  if [ $((SECONDS - LISTENING)) -ge "$LOAD_SECONDS" ] || [ $((SECONDS - STARTED)) -ge "$TOTAL_SECONDS" ]; then
+    echo "FAIL: plugin never loaded (no marker $((SECONDS - LISTENING))s after the host listened)"
+    cat "$WORKDIR/serve.log"
+    exit 1
+  fi
+  sleep 1
+done
+echo "==> plugin loaded $((SECONDS - LISTENING))s after the host listened"
 
 TOOLS=$(node -e "const m=require('$MARKER'); console.log(m.tools.length); if(!m.tools.includes('inkbox_send_email')||!m.tools.includes('inkbox_doctor')||m.tools.filter(t=>t.startsWith('inkbox_slack_')).length!==8||!m.tools.includes('inkbox_get_imessage_thread')||!m.tools.includes('inkbox_credentials_get_secret')) process.exit(1);")
 echo "==> plugin loaded with $TOOLS tools registered"
