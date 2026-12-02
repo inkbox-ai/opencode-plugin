@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createBurstBuffer } from "../../src/gateway/burst.js";
 import { DeliveryWork } from "../../src/gateway/delivery-work.js";
 import { saveHostedCall } from "../../src/gateway/hosted-call-registry.js";
+import { ModelTurnError } from "../../src/gateway/model-failure.js";
 import { createStateStore, type DurableTurn } from "../../src/gateway/state.js";
 
 const roots: string[] = [];
@@ -161,6 +162,47 @@ it("keeps uncertain work protected but excludes settled failures from activity",
   expect(work.activity()).toEqual({ pending: 0, uncertain: 0 });
   store.updateTurn("failed", { uncertainStage: "delivery" });
   expect(work.activity()).toEqual({ pending: 0, uncertain: 1 });
+});
+it("reports a classified model failure with its code across a reopen", async () => {
+  const { work, store } = setup();
+  const fail = (id: string, error: Error) =>
+    work.dispatch(id, async () => {
+      await work
+        .track(async () => {
+          work.state.saveTurn(turn(id));
+          work.state.updateTurn(id, {
+            state: "failed",
+            ...(error instanceof ModelTurnError ? { failureCode: error.code } : {}),
+          });
+          throw error;
+        })
+        .catch(() => {});
+      return true;
+    });
+  await fail("quota", new ModelTurnError("refused", "model_quota_exceeded"));
+  await fail("auth", new ModelTurnError("refused", "model_auth_failed"));
+  await fail("unclassified", new Error("turn failed"));
+  expect(work.status("quota")).toEqual({ state: "failed", code: "model_quota_exceeded" });
+  expect(work.status("auth")).toEqual({ state: "failed", code: "model_auth_failed" });
+  expect(work.status("unclassified")).toBe("uncertain");
+  const reopened = new DeliveryWork(store);
+  expect(reopened.status("quota")).toEqual({ state: "failed", code: "model_quota_exceeded" });
+  expect(reopened.activity()).toEqual({ pending: 0, uncertain: 1 });
+});
+it("keeps a classified failure pending until its other work settles", async () => {
+  const { work, store } = setup();
+  await work.dispatch("event", async () => {
+    work.state.saveTurn(turn("other"));
+    await work
+      .track(async () => {
+        throw new ModelTurnError("refused", "model_unavailable");
+      })
+      .catch(() => {});
+    return true;
+  });
+  expect(work.status("event")).toBe("pending");
+  store.updateTurn("other", { state: "delivered" });
+  expect(work.status("event")).toEqual({ state: "failed", code: "model_unavailable" });
 });
 it("retires only expired completed receipts at capacity and retains duplicate protection", async () => {
   const { work, store } = setup();

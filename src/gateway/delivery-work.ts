@@ -1,12 +1,14 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { getHostedCall } from "./hosted-call-registry.js";
+import { MODEL_FAILURE_CODES, type ModelFailureCode, ModelTurnError } from "./model-failure.js";
 import type { DurableTurn, StateStore } from "./state.js";
 
 type Receipt = {
   turns: string[];
   routed: boolean;
   failed?: boolean;
+  failureCode?: ModelFailureCode;
   outstanding?: number;
   epoch?: string;
   completed?: boolean;
@@ -15,6 +17,11 @@ type Receipt = {
   hostedCall?: { identityId: string; callId: string };
 };
 export type DeliveryState = "absent" | "pending" | "completed" | "failed" | "uncertain";
+/** A classified failure carries its code; every other outcome stays a plain state. */
+export type DeliveryOutcome = DeliveryState | { state: "failed"; code: ModelFailureCode };
+
+const failure = (code: ModelFailureCode | undefined): DeliveryOutcome =>
+  code && MODEL_FAILURE_CODES.includes(code) ? { state: "failed", code } : "failed";
 
 export class DeliveryWork {
   private readonly epoch = randomUUID();
@@ -81,14 +88,19 @@ export class DeliveryWork {
       consumed = true;
       const scope = [...new Set([...(this.source.getStore() ?? []), ...sources])];
       let failed = true;
+      let code: ModelFailureCode | undefined;
       try {
         await this.source.run(scope, task);
         failed = false;
+      } catch (error) {
+        if (error instanceof ModelTurnError) code = error.code;
+        throw error;
       } finally {
         const current = this.receipts();
         for (const id of sources) {
           current[id]!.outstanding = Math.max(0, (current[id]!.outstanding ?? 0) - 1);
-          if (failed) current[id]!.failed = true;
+          if (code) current[id]!.failureCode = code;
+          else if (failed) current[id]!.failed = true;
         }
         this.base.update({ deliveryWork: current });
       }
@@ -101,7 +113,7 @@ export class DeliveryWork {
     id: string,
     route: () => Promise<boolean | undefined>,
     hostedCall?: Receipt["hostedCall"],
-  ): Promise<DeliveryState> {
+  ): Promise<DeliveryOutcome> {
     if (!id || id.length > 256) throw new Error("A bounded delivery identity is required.");
     const records = this.receipts();
     if (records[id]) return this.status(id);
@@ -133,7 +145,7 @@ export class DeliveryWork {
     }
     return this.status(id);
   }
-  status(id: string): DeliveryState {
+  status(id: string): DeliveryOutcome {
     const snapshot = this.base.read();
     const records = snapshot.deliveryWork as Record<string, Receipt> | undefined;
     const receipt = records?.[id];
@@ -149,7 +161,7 @@ export class DeliveryWork {
     id: string,
     receipt: Receipt | undefined,
     turns: Record<string, DurableTurn>,
-  ): DeliveryState {
+  ): DeliveryOutcome {
     if (!receipt) return "absent";
     if (receipt.completed) return "completed";
     if (receipt.quarantined) return "failed";
@@ -166,14 +178,15 @@ export class DeliveryWork {
     for (const id of receipt.turns) {
       const turn = turns[id];
       if (!turn || turn.uncertainStage) return "uncertain";
-      if (turn.state === "failed") return "failed";
+      if (turn.state === "failed") return failure(turn.failureCode ?? receipt.failureCode);
       if (
         !["delivered", "interrupted", "context_only"].includes(turn.state) &&
         !(turn.state === "completed" && !turn.deliver)
       )
         pending = true;
     }
-    return pending ? "pending" : "completed";
+    if (pending) return "pending";
+    return receipt.failureCode ? failure(receipt.failureCode) : "completed";
   }
   quarantine(id: string): void {
     const records = this.receipts();

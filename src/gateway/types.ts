@@ -268,8 +268,8 @@ export interface GatewayHandle {
   dispatchVerified?(
     id: string,
     event: VerifiedEvent,
-  ): Promise<import("./delivery-work.js").DeliveryState>;
-  eventState?(id: string): import("./delivery-work.js").DeliveryState;
+  ): Promise<import("./delivery-work.js").DeliveryOutcome>;
+  eventState?(id: string): import("./delivery-work.js").DeliveryOutcome;
   quarantineDelivery?(id: string): void;
   activity?(): { pending: number; uncertain: number };
   ready?(): boolean;

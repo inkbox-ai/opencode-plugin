@@ -19,6 +19,7 @@ import {
   saveHostedCall,
   settleHostedSmsAttempt,
 } from "../../src/gateway/hosted-call-registry.js";
+import { ModelTurnError } from "../../src/gateway/model-failure.js";
 import { queueReadiness } from "../../src/gateway/readiness.js";
 import { createSessionManager, extractText } from "../../src/gateway/sessions.js";
 import { createStateStore, type DurableTurn } from "../../src/gateway/state.js";
@@ -1441,6 +1442,45 @@ describe("capture turns", () => {
         .listTurns()
         .find((candidate) => candidate.a2aContext?.taskId === "task-1");
       expect(turn?.state).toBe("failed");
+    } finally {
+      await d.mgr.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    [
+      {
+        name: "APIError",
+        data: { message: "quota", statusCode: 429, responseBody: "insufficient_quota" },
+      },
+      "model_quota_exceeded",
+    ],
+    [
+      { name: "ProviderAuthError", data: { providerID: "p", message: "invalid key" } },
+      "model_auth_failed",
+    ],
+    [{ name: "APIError", data: { message: "model unavailable" } }, undefined],
+  ])("records the provider failure code of a failed run (%j)", async (error, code) => {
+    vi.useFakeTimers();
+    const d = makeManager();
+    try {
+      const submit = d.opencode.session.promptAsync.getMockImplementation()!;
+      d.opencode.session.promptAsync.mockImplementation(async (o: any) => {
+        const result = await submit(o);
+        d.messages.get(o.path.id)!.at(-1).info.error = error;
+        return result;
+      });
+      const outcome = d.mgr.runInbound("inbound:payments", "event", "delivery-1").catch((e) => e);
+      await vi.advanceTimersByTimeAsync(10_000);
+      const failure = await outcome;
+      expect(failure).toBeInstanceOf(code ? ModelTurnError : Error);
+      if (code) expect(failure.code).toBe(code);
+      const turn = d.state
+        .listTurns()
+        .find((candidate) => candidate.inboundDeliveryId === "delivery-1");
+      expect(turn?.state).toBe("failed");
+      expect(turn?.failureCode).toBe(code);
     } finally {
       await d.mgr.close();
       vi.useRealTimers();

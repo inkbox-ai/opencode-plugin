@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.31 (unreleased)
+
+- Report a hosted delivery whose turn ended because the model provider refused or could not serve it as failed with a code (`model_quota_exceeded`, `model_auth_failed` or `model_unavailable`) instead of uncertain. The turn's failure code is kept in the gateway journal across restarts. Failures that cannot be classified are reported as before.
+
 ## 0.2.30 (unreleased)
 
 - Fail an inbound A2A task with a short generic reason when the agent run fails. Previously the task stayed working with progress updates continuing. Error details are not sent to the caller. Explicit outcomes, cancellation, `[SILENT]`, and ambiguous reply fencing are unchanged.

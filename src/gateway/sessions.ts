@@ -46,6 +46,7 @@ import {
   clearHostedSmsCapture,
   getHostedCall,
 } from "./hosted-call-registry.js";
+import { classifyModelFailure, ModelTurnError } from "./model-failure.js";
 import { buildIdentitySystem, frameCapture, frameInbound, SILENT } from "./prompts.js";
 import { prepareReply, ReplyPreparationError, sentEmailReply } from "./reply.js";
 import { companionWakes, mentionsAgent, sameAuthor } from "./response-policy.js";
@@ -1060,7 +1061,9 @@ export function createSessionManager(
         );
       const last = assistants.at(-1);
       if (last?.info?.error) {
-        throw new Error(`OpenCode turn failed: ${JSON.stringify(last.info.error).slice(0, 300)}`);
+        const message = `OpenCode turn failed: ${JSON.stringify(last.info.error).slice(0, 300)}`;
+        const code = classifyModelFailure(last.info.error);
+        throw code ? new ModelTurnError(message, code) : new Error(message);
       }
       // A completed assistant step can still be followed by tool work or a
       // model retry. Keep the turn's side-effect guards until the final answer.
@@ -1320,6 +1323,7 @@ export function createSessionManager(
             retryCount,
             retryAt: undefined,
             state: latest.companion ? "paused" : "failed",
+            ...(err instanceof ModelTurnError ? { failureCode: err.code } : {}),
             // These persisted states precede the submission checkpoint. Keep
             // the failed receipt without blocking new, independently valid work.
             ...(["hydrating", "queued"].includes(latest.state) && !latest.uncertainStage
