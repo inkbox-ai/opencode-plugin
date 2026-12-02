@@ -22,6 +22,12 @@ export XDG_STATE_HOME="$SMOKE_STATE_DIR/xdg-state"
 MARKER="$WORKDIR/loaded.json"
 cleanup() {
   kill "${MOCK_PID:-}" "${SERVE_PID:-}" 2>/dev/null || true
+  # A host that ignores SIGTERM must not hang the job.
+  for _ in $(seq 1 20); do
+    kill -0 "${MOCK_PID:-}" 2>/dev/null || kill -0 "${SERVE_PID:-}" 2>/dev/null || break
+    sleep 0.5
+  done
+  kill -9 "${MOCK_PID:-}" "${SERVE_PID:-}" 2>/dev/null || true
   wait "${MOCK_PID:-}" "${SERVE_PID:-}" 2>/dev/null || true
   if [ "${KEEP_SMOKE_FILES:-}" = "1" ]; then
     echo "Fixture directories: $WORKDIR $SMOKE_STATE_DIR"
@@ -127,13 +133,14 @@ sleep 2
 # Plugin loading is lazy — the first project-scoped API request triggers it.
 curl -s -m 30 "http://127.0.0.1:$PORT/session?directory=$WORKDIR" >/dev/null || true
 
-for _ in $(seq 1 60); do
+# A cold host installs the plugin's dependencies on its first load.
+for _ in $(seq 1 180); do
   [ -f "$MARKER" ] && break
   kill -0 "$SERVE_PID" 2>/dev/null || { echo "FAIL: opencode serve exited early"; cat "$WORKDIR/serve.log"; exit 1; }
   sleep 1
 done
 
-[ -f "$MARKER" ] || { echo "FAIL: plugin never loaded (no marker after 60s)"; cat "$WORKDIR/serve.log"; exit 1; }
+[ -f "$MARKER" ] || { echo "FAIL: plugin never loaded (no marker after 180s)"; cat "$WORKDIR/serve.log"; exit 1; }
 
 TOOLS=$(node -e "const m=require('$MARKER'); console.log(m.tools.length); if(!m.tools.includes('inkbox_send_email')||!m.tools.includes('inkbox_doctor')||m.tools.filter(t=>t.startsWith('inkbox_slack_')).length!==8||!m.tools.includes('inkbox_get_imessage_thread')||!m.tools.includes('inkbox_credentials_get_secret')) process.exit(1);")
 echo "==> plugin loaded with $TOOLS tools registered"
