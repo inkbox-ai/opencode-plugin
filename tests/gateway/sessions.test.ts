@@ -1481,6 +1481,8 @@ describe("capture turns", () => {
         .find((candidate) => candidate.inboundDeliveryId === "delivery-1");
       expect(turn?.state).toBe("failed");
       expect(turn?.failureCode).toBe(code);
+      // A quota or key refusal is definitive: it settles on the first attempt.
+      if (code) expect(turn?.retryCount).toBe(1);
     } finally {
       await d.mgr.close();
       vi.useRealTimers();

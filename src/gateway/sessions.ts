@@ -1311,6 +1311,9 @@ export function createSessionManager(
         return;
       }
       const leaseLost = String(err).includes("Durable turn lease was lost");
+      // A classified provider refusal settles the turn as failed, Companion included; only an
+      // unavailable provider is worth retrying.
+      const failureCode = err instanceof ModelTurnError ? err.code : undefined;
       if (
         !closing &&
         !leaseLost &&
@@ -1318,12 +1321,15 @@ export function createSessionManager(
         ["hydrating", "queued", "completed", "submitted"].includes(latest.state)
       ) {
         const retryCount = (latest.retryCount ?? 0) + 1;
-        if (retryCount > 5 && !retryableRead(err)) {
+        if (
+          (retryCount > 5 || (failureCode && failureCode !== "model_unavailable")) &&
+          !retryableRead(err)
+        ) {
           deps.state.updateTurn(id, {
             retryCount,
             retryAt: undefined,
-            state: latest.companion ? "paused" : "failed",
-            ...(err instanceof ModelTurnError ? { failureCode: err.code } : {}),
+            state: latest.companion && !failureCode ? "paused" : "failed",
+            ...(failureCode ? { failureCode } : {}),
             // These persisted states precede the submission checkpoint. Keep
             // the failed receipt without blocking new, independently valid work.
             ...(["hydrating", "queued"].includes(latest.state) && !latest.uncertainStage
@@ -1346,7 +1352,8 @@ export function createSessionManager(
       }
       if (!closing && !leaseLost && latest && !TERMINAL.has(latest.state))
         deps.state.updateTurn(id, {
-          state: turn.companion ? "paused" : "failed",
+          state: turn.companion && !failureCode ? "paused" : "failed",
+          ...(failureCode ? { failureCode } : {}),
           error: String(err),
         });
       deps.logger.error("turn.failed", { chatKey: turn.chatKey, error: String(err) });

@@ -175,17 +175,20 @@ export class DeliveryWork {
       if (call.state === "failed") return "failed";
       if (call.state !== "completed") pending = true;
     }
+    // A failed turn settles the delivery only once no other turn is uncertain or still running.
+    let failedTurn: DurableTurn | undefined;
     for (const id of receipt.turns) {
       const turn = turns[id];
       if (!turn || turn.uncertainStage) return "uncertain";
-      if (turn.state === "failed") return failure(turn.failureCode ?? receipt.failureCode);
-      if (
+      if (turn.state === "failed") failedTurn ??= turn;
+      else if (
         !["delivered", "interrupted", "context_only"].includes(turn.state) &&
         !(turn.state === "completed" && !turn.deliver)
       )
         pending = true;
     }
     if (pending) return "pending";
+    if (failedTurn) return failure(failedTurn.failureCode ?? receipt.failureCode);
     return receipt.failureCode ? failure(receipt.failureCode) : "completed";
   }
   quarantine(id: string): void {

@@ -204,6 +204,18 @@ it("keeps a classified failure pending until its other work settles", async () =
   store.updateTurn("other", { state: "delivered" });
   expect(work.status("event")).toEqual({ state: "failed", code: "model_unavailable" });
 });
+it("keeps a failed turn's delivery pending while another of its turns still runs", async () => {
+  const { work, store } = setup();
+  await work.dispatch("event", async () => {
+    work.state.saveTurn(turn("failed"));
+    work.state.updateTurn("failed", { state: "failed", failureCode: "model_unavailable" });
+    work.state.saveTurn(turn("running"));
+    return true;
+  });
+  expect(work.status("event")).toBe("pending");
+  store.updateTurn("running", { state: "delivered" });
+  expect(work.status("event")).toEqual({ state: "failed", code: "model_unavailable" });
+});
 it("retires only expired completed receipts at capacity and retains duplicate protection", async () => {
   const { work, store } = setup();
   const records = Object.fromEntries(

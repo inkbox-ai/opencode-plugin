@@ -70,6 +70,7 @@ describe("classifyModelFailure", () => {
     { name: "MessageAbortedError", data: { message: "aborted" } },
     { name: "MessageOutputLengthError", data: {} },
     { name: "UnknownError", data: { message: "prompt is too long" } },
+    { name: "UnknownError", data: { message: "billing webhook returned 400" } },
     new Error("Durable turn lease was lost."),
   ])("leaves %j unclassified", (error) => {
     expect(classifyModelFailure(error)).toBeUndefined();
