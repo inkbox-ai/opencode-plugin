@@ -27,6 +27,10 @@ describe("classifyModelFailure", () => {
     ],
     ["Quota exceeded. Check your plan and billing details.", "model_quota_exceeded"],
     [
+      { name: "UnknownError", data: { message: '{"error":{"code":"payment_required"}}' } },
+      "model_quota_exceeded",
+    ],
+    [
       { name: "ProviderAuthError", data: { providerID: "p", message: "no key" } },
       "model_auth_failed",
     ],
