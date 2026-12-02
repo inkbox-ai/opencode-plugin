@@ -13,6 +13,8 @@ type Receipt = {
   epoch?: string;
   completed?: boolean;
   completedAt?: number;
+  /** When a classified failure settled it; expires like a completion. */
+  settledAt?: number;
   quarantined?: boolean;
   hostedCall?: { identityId: string; callId: string };
 };
@@ -119,8 +121,8 @@ export class DeliveryWork {
     if (records[id]) return this.status(id);
     const now = Date.now();
     for (const [key, receipt] of Object.entries(records)) {
-      if (!receipt.completed && !receipt.quarantined) continue;
-      receipt.completedAt ??= now;
+      if (!receipt.completed && !receipt.quarantined && !receipt.settledAt) continue;
+      receipt.completedAt ??= receipt.settledAt ?? now;
       if (receipt.completedAt < now - 14 * 86400_000) delete records[key];
     }
     this.base.update({ deliveryWork: records });
@@ -150,11 +152,7 @@ export class DeliveryWork {
     const records = snapshot.deliveryWork as Record<string, Receipt> | undefined;
     const receipt = records?.[id];
     const state = this.stateOf(id, receipt, snapshot.turns);
-    if (state === "completed" && receipt && !receipt.completed) {
-      receipt.completed = true;
-      receipt.completedAt = Date.now();
-      this.base.update({ deliveryWork: records });
-    }
+    if (receipt && settle(receipt, state)) this.base.update({ deliveryWork: records });
     return state;
   }
   private stateOf(
@@ -166,7 +164,8 @@ export class DeliveryWork {
     if (receipt.completed) return "completed";
     if (receipt.quarantined) return "failed";
     if (this.active.has(id)) return "pending";
-    if (receipt.failed || !receipt.routed) return "uncertain";
+    // A route that rejected with a classified refusal still settles with its code.
+    if (!receipt.failureCode && (receipt.failed || !receipt.routed)) return "uncertain";
     if ((receipt.outstanding ?? 0) > 0 && receipt.epoch !== this.epoch) return "uncertain";
     let pending = (receipt.outstanding ?? 0) > 0;
     if (receipt.hostedCall) {
@@ -175,13 +174,20 @@ export class DeliveryWork {
       if (call.state === "failed") return "failed";
       if (call.state !== "completed") pending = true;
     }
-    // A failed turn settles the delivery only once no other turn is uncertain or still running.
+    // A failed turn settles the delivery only once no other turn is uncertain or still running,
+    // and only with a code when every failed turn has one.
     let failedTurn: DurableTurn | undefined;
     for (const id of receipt.turns) {
       const turn = turns[id];
       if (!turn || turn.uncertainStage) return "uncertain";
-      if (turn.state === "failed") failedTurn ??= turn;
-      else if (
+      if (turn.state === "failed") {
+        if (
+          !failedTurn ||
+          ((failedTurn.failureCode ?? receipt.failureCode) &&
+            !(turn.failureCode ?? receipt.failureCode))
+        )
+          failedTurn = turn;
+      } else if (
         !["delivered", "interrupted", "context_only"].includes(turn.state) &&
         !(turn.state === "completed" && !turn.deliver)
       )
@@ -227,15 +233,25 @@ export class DeliveryWork {
       (snapshot.deliveryWork ?? {}) as Record<string, Receipt>,
     )) {
       const status = this.stateOf(id, receipt, snapshot.turns);
-      if (status === "completed" && !receipt.completed) {
-        receipt.completed = true;
-        receipt.completedAt = Date.now();
-        changed = true;
-      }
+      if (settle(receipt, status)) changed = true;
       if (status === "pending") pending++;
       if (status === "uncertain") uncertain++;
     }
     if (changed) this.base.update({ deliveryWork: snapshot.deliveryWork });
     return { pending, uncertain };
   }
+}
+
+/** Marks a settled receipt so it expires under the receipt retention; true when it changed. */
+function settle(receipt: Receipt, state: DeliveryOutcome): boolean {
+  if (state === "completed" && !receipt.completed) {
+    receipt.completed = true;
+    receipt.completedAt = Date.now();
+    return true;
+  }
+  if (typeof state === "object" && !receipt.settledAt) {
+    receipt.settledAt = Date.now();
+    return true;
+  }
+  return false;
 }

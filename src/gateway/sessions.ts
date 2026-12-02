@@ -1311,8 +1311,8 @@ export function createSessionManager(
         return;
       }
       const leaseLost = String(err).includes("Durable turn lease was lost");
-      // A classified provider refusal settles the turn as failed, Companion included; only an
-      // unavailable provider is worth retrying.
+      // A classified provider refusal settles the turn as failed, Companion included: a retry would
+      // only re-read the same errored session.
       const failureCode = err instanceof ModelTurnError ? err.code : undefined;
       if (
         !closing &&
@@ -1321,10 +1321,7 @@ export function createSessionManager(
         ["hydrating", "queued", "completed", "submitted"].includes(latest.state)
       ) {
         const retryCount = (latest.retryCount ?? 0) + 1;
-        if (
-          (retryCount > 5 || (failureCode && failureCode !== "model_unavailable")) &&
-          !retryableRead(err)
-        ) {
+        if ((retryCount > 5 || failureCode) && !retryableRead(err)) {
           deps.state.updateTurn(id, {
             retryCount,
             retryAt: undefined,

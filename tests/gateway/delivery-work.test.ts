@@ -216,6 +216,57 @@ it("keeps a failed turn's delivery pending while another of its turns still runs
   store.updateTurn("running", { state: "delivered" });
   expect(work.status("event")).toEqual({ state: "failed", code: "model_unavailable" });
 });
+it.each([
+  ["quota first", ["model_quota_exceeded", undefined]],
+  ["unclassified first", [undefined, "model_quota_exceeded"]],
+] as const)(
+  "keeps a delivery with an unclassified failed turn unknown (%s)",
+  async (_order, codes) => {
+    const { work } = setup();
+    await work.dispatch("event", async () => {
+      codes.forEach((code, index) => {
+        work.state.saveTurn(turn(`turn-${index}`));
+        work.state.updateTurn(`turn-${index}`, {
+          state: "failed",
+          ...(code ? { failureCode: code } : {}),
+        });
+      });
+      return true;
+    });
+    expect(work.status("event")).toBe("failed");
+  },
+);
+it("settles a delivery whose route rejected with a classified refusal", async () => {
+  const { work } = setup();
+  const outcome = await work
+    .dispatch("email", () =>
+      work
+        .track(async () => {
+          throw new ModelTurnError("refused", "model_quota_exceeded");
+        })
+        .then(() => true),
+    )
+    .catch((error) => error);
+  expect(outcome).not.toBe("completed");
+  expect(work.status("email")).toEqual({ state: "failed", code: "model_quota_exceeded" });
+});
+it("expires settled classified failures like completions", async () => {
+  const { work, store } = setup();
+  const records = Object.fromEntries(
+    Array.from({ length: 20000 }, (_, i) => [
+      String(i),
+      {
+        turns: [],
+        routed: true,
+        failureCode: "model_quota_exceeded",
+        settledAt: Date.now() - 15 * 86400_000,
+      },
+    ]),
+  );
+  store.update({ deliveryWork: records });
+  expect(await work.dispatch("new", async () => true)).toBe("completed");
+  expect(work.status("0")).toBe("absent");
+});
 it("retires only expired completed receipts at capacity and retains duplicate protection", async () => {
   const { work, store } = setup();
   const records = Object.fromEntries(
