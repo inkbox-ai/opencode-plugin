@@ -28,7 +28,7 @@ import {
   WhatsAppPreflightError,
   whatsappDestination,
 } from "../whatsapp-groups.js";
-import { hasExplicitWhatsAppReply } from "../whatsapp-native.js";
+import { explicitWhatsAppReplyState, hasExplicitWhatsAppReply } from "../whatsapp-native.js";
 import {
   assertCompanionSize,
   COMPANION_MAX_BYTES,
@@ -1316,16 +1316,41 @@ export function createSessionManager(
       const failureCode = err instanceof ModelTurnError ? err.code : undefined;
       // A reply the agent already sent, or may have sent, decides the outcome, not the refusal.
       if (failureCode && !closing && !leaseLost && latest?.state === "submitted") {
-        try {
-          if ((await replyState(deps.inkbox, latest, dirname(deps.state.filePath))) !== "none") {
-            await finish(latest, SILENT);
-            return;
-          }
-        } catch (error) {
-          deps.logger.warn("turn.reply_check_failed", {
-            chatKey: turn.chatKey,
-            error: String(error),
+        const whatsapp = explicitWhatsAppReplyState(latest.replyTarget, deps.state);
+        if (whatsapp === "uncertain") {
+          deps.state.updateTurn(id, {
+            state: "failed",
+            uncertainStage: "delivery",
+            executionFenced: true,
+            error: "Explicit WhatsApp reply outcome is unconfirmed; reconcile its original send.",
           });
+          settle(id, undefined);
+          return;
+        }
+        const replied =
+          whatsapp === "sent" ||
+          (await replyState(deps.inkbox, latest, dirname(deps.state.filePath))) !== "none";
+        if (replied) {
+          try {
+            await finish(latest, SILENT);
+          } catch (error) {
+            // Another owner has the turn now; its outcome is not ours to write.
+            if (String(error).includes("Durable turn lease was lost")) return;
+            const current = deps.state.getTurn(id);
+            if (current && !TERMINAL.has(current.state))
+              deps.state.updateTurn(id, {
+                state: "failed",
+                uncertainStage: "delivery",
+                executionFenced: true,
+                error: String(error),
+              });
+            deps.logger.warn("turn.reply_finish_failed", {
+              chatKey: turn.chatKey,
+              error: String(error),
+            });
+            settle(id, undefined, error);
+          }
+          return;
         }
       }
       if (

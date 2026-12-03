@@ -377,6 +377,27 @@ export function hasExplicitWhatsAppReply(
   );
 }
 
+/**
+ * The outcome of this source's explicit WhatsApp replies: "sent" once one came back with a message
+ * ID, "uncertain" while one is unresolved, "rejected" when every attempt was refused.
+ */
+export function explicitWhatsAppReplyState(
+  target: ReplyTarget | undefined,
+  store: StateStore,
+): "sent" | "uncertain" | "rejected" | "none" {
+  if (!target?.whatsappSource) return "none";
+  const sends = Object.values((store.read().whatsappSends ?? {}) as Record<string, any>).filter(
+    (send) =>
+      send.explicit &&
+      send.sourceId === target.whatsappSource!.messageId &&
+      send.identityId === target.whatsappSource!.identityId &&
+      send.conversationId?.toLowerCase() === target.conversationId?.toLowerCase(),
+  );
+  if (sends.some((send) => send.state === "sent" && send.messageId)) return "sent";
+  if (sends.some((send) => send.state !== "rejected")) return "uncertain";
+  return sends.length ? "rejected" : "none";
+}
+
 /** Forward only the documented public policy envelope, not arbitrary provider bodies. */
 export function publicWhatsAppPolicy(error: unknown): Record<string, unknown> | undefined {
   if (!error || typeof error !== "object") return;

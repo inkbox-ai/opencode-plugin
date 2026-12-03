@@ -46,6 +46,11 @@ export function classifyModelFailure(error: unknown): ModelFailureCode | undefin
     data.code,
     data.type,
     data.responseBody,
+    typeof value.response?.body === "string"
+      ? value.response.body
+      : value.response?.body
+        ? JSON.stringify(value.response.body)
+        : undefined,
   ]
     .filter((part) => typeof part === "string")
     .join(" ");

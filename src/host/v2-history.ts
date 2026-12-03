@@ -97,8 +97,9 @@ export function projectHistory(messages: SessionMessageInfo[], sessionID: string
         ambiguous = true;
       }
     }
-    if (message.type !== "assistant") return [];
+    // A failed compaction carries the provider error too.
     if ((message as any).error) lastError = (message as any).error;
+    if (message.type !== "assistant") return [];
     const parts = message.content.map((part): any => {
       if (part.type !== "tool") return part;
       const state = part.state as any;
