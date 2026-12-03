@@ -19,6 +19,7 @@ import {
   saveHostedCall,
   settleHostedSmsAttempt,
 } from "../../src/gateway/hosted-call-registry.js";
+import { ModelTurnError } from "../../src/gateway/model-failure.js";
 import { queueReadiness } from "../../src/gateway/readiness.js";
 import { createSessionManager, extractText } from "../../src/gateway/sessions.js";
 import { createStateStore, type DurableTurn } from "../../src/gateway/state.js";
@@ -27,6 +28,21 @@ import * as slackActivity from "../../src/slack-activity.js";
 import { VoiceNoteInbox } from "../../src/voice-notes.js";
 import { prepareWhatsApp, reserveWhatsAppIngress } from "../../src/whatsapp-native.js";
 import fixture from "../fixtures/companion-v1.json" with { type: "json" };
+
+const terminalReply = vi.hoisted(() => ({
+  state: undefined as "accepted" | "uncertain" | undefined,
+  onCheck: undefined as (() => void) | undefined,
+}));
+vi.mock("../../src/terminal-reply.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/terminal-reply.js")>();
+  return {
+    ...actual,
+    replyState: (...args: Parameters<typeof actual.replyState>) =>
+      terminalReply.state
+        ? (terminalReply.onCheck?.(), Promise.resolve(terminalReply.state))
+        : actual.replyState(...args),
+  };
+});
 
 const tmpDirs: string[] = [];
 
@@ -1446,6 +1462,163 @@ describe("capture turns", () => {
       vi.useRealTimers();
     }
   });
+
+  it.each([
+    [
+      {
+        name: "APIError",
+        data: { message: "quota", statusCode: 429, responseBody: "insufficient_quota" },
+      },
+      "model_quota_exceeded",
+    ],
+    [
+      { name: "ProviderAuthError", data: { providerID: "p", message: "invalid key" } },
+      "model_auth_failed",
+    ],
+    [{ name: "APIError", data: { message: "model unavailable" } }, undefined],
+  ])("records the provider failure code of a failed run (%j)", async (error, code) => {
+    vi.useFakeTimers();
+    const d = makeManager();
+    try {
+      const submit = d.opencode.session.promptAsync.getMockImplementation()!;
+      d.opencode.session.promptAsync.mockImplementation(async (o: any) => {
+        const result = await submit(o);
+        d.messages.get(o.path.id)!.at(-1).info.error = error;
+        return result;
+      });
+      const outcome = d.mgr.runInbound("inbound:payments", "event", "delivery-1").catch((e) => e);
+      await vi.advanceTimersByTimeAsync(10_000);
+      const failure = await outcome;
+      expect(failure).toBeInstanceOf(code ? ModelTurnError : Error);
+      if (code) expect(failure.code).toBe(code);
+      const turn = d.state
+        .listTurns()
+        .find((candidate) => candidate.inboundDeliveryId === "delivery-1");
+      expect(turn?.state).toBe("failed");
+      expect(turn?.failureCode).toBe(code);
+      // A quota or key refusal is definitive: it settles on the first attempt.
+      if (code) expect(turn?.retryCount).toBe(1);
+    } finally {
+      await d.mgr.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["accepted", "uncertain"] as const)(
+    "lets a %s reply decide a turn the provider then refused",
+    async (reply) => {
+      vi.useFakeTimers();
+      terminalReply.state = reply;
+      const d = makeManager();
+      try {
+        const submit = d.opencode.session.promptAsync.getMockImplementation()!;
+        d.opencode.session.promptAsync.mockImplementation(async (o: any) => {
+          const result = await submit(o);
+          d.messages.get(o.path.id)!.at(-1).info.error = {
+            name: "APIError",
+            data: { message: "quota", statusCode: 429, responseBody: "insufficient_quota" },
+          };
+          return result;
+        });
+        const outcome = d.mgr.runInbound("inbound:payments", "event", "delivery-1").catch((e) => e);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(await outcome).not.toBeInstanceOf(ModelTurnError);
+        const turn = d.state
+          .listTurns()
+          .find((candidate) => candidate.inboundDeliveryId === "delivery-1");
+        expect(turn?.failureCode).toBeUndefined();
+        if (reply === "accepted") expect(turn?.state).not.toBe("failed");
+        else expect(turn).toMatchObject({ state: "failed", uncertainStage: "delivery" });
+      } finally {
+        terminalReply.state = undefined;
+        await d.mgr.close();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("leaves a refused turn to the owner that took its lease while the reply settled", async () => {
+    vi.useFakeTimers();
+    terminalReply.state = "accepted";
+    const d = makeManager();
+    try {
+      const submit = d.opencode.session.promptAsync.getMockImplementation()!;
+      d.opencode.session.promptAsync.mockImplementation(async (o: any) => {
+        const result = await submit(o);
+        d.messages.get(o.path.id)!.at(-1).info.error = {
+          name: "APIError",
+          data: { message: "quota", statusCode: 429, responseBody: "insufficient_quota" },
+        };
+        return result;
+      });
+      // Another worker takes the lease while the refused turn checks its reply.
+      terminalReply.onCheck = () => {
+        terminalReply.onCheck = undefined;
+        const turn = d.state
+          .listTurns()
+          .find((candidate) => candidate.inboundDeliveryId === "delivery-1")!;
+        d.state.updateTurn(turn.id, { leaseUntil: Date.now() - 1 });
+        d.state.claimTurn(turn.id, "other-owner", 600_000);
+      };
+      void d.mgr.runInbound("inbound:payments", "event", "delivery-1").catch(() => {});
+      await vi.advanceTimersByTimeAsync(10_000);
+      const turn = d.state
+        .listTurns()
+        .find((candidate) => candidate.inboundDeliveryId === "delivery-1");
+      expect(turn?.failureCode).toBeUndefined();
+      expect(turn?.state).not.toBe("failed");
+    } finally {
+      terminalReply.state = undefined;
+      terminalReply.onCheck = undefined;
+      await d.mgr.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["sent", { state: "sent", messageId: "wa-explicit" }],
+    ["unconfirmed", { state: "started" }],
+  ] as const)(
+    "lets an explicit %s WhatsApp reply decide a turn the provider then refused",
+    async (kind, send) => {
+      const h = makeManager();
+      try {
+        const submit = h.opencode.session.promptAsync.getMockImplementation()!;
+        h.opencode.session.promptAsync.mockImplementation(async (o: any) => {
+          const result = await submit(o);
+          h.state.updateWhatsAppSend("explicit-key", () => ({
+            identityId: "identity-1",
+            sourceId: "wa-source",
+            conversationId: "conv-1",
+            explicit: true,
+            idempotencyKey: "explicit-key",
+            ...send,
+          }));
+          h.messages.get(o.path.id)!.at(-1).info.error = {
+            name: "APIError",
+            data: { message: "quota", statusCode: 429, responseBody: "insufficient_quota" },
+          };
+          return result;
+        });
+        await h.mgr.handleInbound(
+          sms("WhatsApp question", {
+            channel: "whatsapp",
+            messageId: "wa-source",
+            whatsappSource: { messageId: "wa-source", identityId: "identity-1" },
+          }),
+        );
+        const whatsapp = () =>
+          h.state.listTurns().find((turn) => turn.replyTarget?.channel === "whatsapp");
+        await vi.waitFor(() => expect(["delivered", "failed"]).toContain(whatsapp()?.state));
+        expect(whatsapp()?.failureCode).toBeUndefined();
+        expect(h.identity.sendWhatsApp).not.toHaveBeenCalled();
+        if (kind === "sent") expect(whatsapp()?.state).toBe("delivered");
+        else expect(whatsapp()).toMatchObject({ state: "failed", uncertainStage: "delivery" });
+      } finally {
+        await h.mgr.close();
+      }
+    },
+  );
 
   it("runs an inbound turn once per delivery and rejoins it after a restart", async () => {
     const d = makeManager();

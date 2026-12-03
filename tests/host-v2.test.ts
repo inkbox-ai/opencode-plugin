@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { configuredPackages, installWrapper, wrapperSource } from "../src/cli/wrappers.js";
 import { resolveConfig } from "../src/config.js";
+import { classifyModelFailure } from "../src/gateway/model-failure.js";
 import { createStateStore } from "../src/gateway/state.js";
 import { registerGatewayOwner } from "../src/host/gateway-owner.js";
 import { bindHostState } from "../src/host/state.js";
@@ -175,6 +176,54 @@ describe("V2 history", () => {
       "msg_first",
       "msg_second",
     ]);
+  });
+  it("keeps the run's provider error on the failed record so refusals still classify", () => {
+    const refused = {
+      ...assistant("msg_refused", "error"),
+      error: { name: "APIError", data: { statusCode: 402, message: "Payment Required" } },
+    };
+    const history = normalizeHistory(
+      [user("msg_first"), refused, { id: "msg_idle", type: "idle", outcome: "failed" }] as any,
+      "ses_test",
+    );
+    const last = history.filter((m) => m.info.parentID === "msg_first").at(-1);
+    expect(classifyModelFailure(last?.info.error)).toBe("model_quota_exceeded");
+    const next = normalizeHistory(
+      [
+        user("msg_first"),
+        refused,
+        { id: "msg_idle", type: "idle", outcome: "failed" },
+        user("msg_second"),
+        { id: "msg_idle2", type: "idle", outcome: "failed" },
+      ] as any,
+      "ses_test",
+    );
+    expect(next.at(-1)?.info.error).toEqual({ message: "OpenCode session failed." });
+  });
+  it("keeps a failed compaction's provider error and reads V2 response bodies", () => {
+    const history = normalizeHistory(
+      [
+        user("msg_first"),
+        {
+          id: "msg_compaction",
+          type: "compaction",
+          status: "failed",
+          error: { type: "provider", message: "Payment Required", status: 402 },
+        },
+        { id: "msg_idle", type: "idle", outcome: "failed" },
+      ] as any,
+      "ses_test",
+    );
+    const last = history.filter((m) => m.info.parentID === "msg_first").at(-1);
+    expect(classifyModelFailure(last?.info.error)).toBe("model_quota_exceeded");
+    expect(
+      classifyModelFailure({
+        type: "provider",
+        message: "Too Many Requests",
+        status: 429,
+        response: { body: '{"error":{"code":"insufficient_quota"}}' },
+      }),
+    ).toBe("model_quota_exceeded");
   });
   it("reads beyond the first history page without repeating order with a cursor", async () => {
     const list = vi

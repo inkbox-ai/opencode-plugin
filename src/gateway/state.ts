@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ActiveA2ATurn } from "../a2a-context.js";
 import type { CompanionTurn } from "./companion.js";
+import type { ModelFailureCode } from "./model-failure.js";
 import type { ReplyTarget, TurnKind } from "./types.js";
 
 export interface DurableHostedCapture {
@@ -60,6 +61,7 @@ export interface DurableTurn {
   output?: string;
   deliveryMessageId?: string;
   error?: string;
+  failureCode?: ModelFailureCode;
   ownerId?: string;
   leaseUntil?: number;
   createdAt: number;

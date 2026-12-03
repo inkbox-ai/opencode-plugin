@@ -28,7 +28,7 @@ import {
   WhatsAppPreflightError,
   whatsappDestination,
 } from "../whatsapp-groups.js";
-import { hasExplicitWhatsAppReply } from "../whatsapp-native.js";
+import { explicitWhatsAppReplyState, hasExplicitWhatsAppReply } from "../whatsapp-native.js";
 import {
   assertCompanionSize,
   COMPANION_MAX_BYTES,
@@ -46,6 +46,7 @@ import {
   clearHostedSmsCapture,
   getHostedCall,
 } from "./hosted-call-registry.js";
+import { classifyModelFailure, ModelTurnError } from "./model-failure.js";
 import { buildIdentitySystem, frameCapture, frameInbound, SILENT } from "./prompts.js";
 import { prepareReply, ReplyPreparationError, sentEmailReply } from "./reply.js";
 import { companionWakes, mentionsAgent, sameAuthor } from "./response-policy.js";
@@ -1060,7 +1061,9 @@ export function createSessionManager(
         );
       const last = assistants.at(-1);
       if (last?.info?.error) {
-        throw new Error(`OpenCode turn failed: ${JSON.stringify(last.info.error).slice(0, 300)}`);
+        const message = `OpenCode turn failed: ${JSON.stringify(last.info.error).slice(0, 300)}`;
+        const code = classifyModelFailure(last.info.error);
+        throw code ? new ModelTurnError(message, code) : new Error(message);
       }
       // A completed assistant step can still be followed by tool work or a
       // model retry. Keep the turn's side-effect guards until the final answer.
@@ -1308,6 +1311,48 @@ export function createSessionManager(
         return;
       }
       const leaseLost = String(err).includes("Durable turn lease was lost");
+      // A classified provider refusal settles the turn as failed, Companion included: a retry would
+      // only re-read the same errored session.
+      const failureCode = err instanceof ModelTurnError ? err.code : undefined;
+      // A reply the agent already sent, or may have sent, decides the outcome, not the refusal.
+      if (failureCode && !closing && !leaseLost && latest?.state === "submitted") {
+        const whatsapp = explicitWhatsAppReplyState(latest.replyTarget, deps.state);
+        if (whatsapp === "uncertain") {
+          deps.state.updateTurn(id, {
+            state: "failed",
+            uncertainStage: "delivery",
+            executionFenced: true,
+            error: "Explicit WhatsApp reply outcome is unconfirmed; reconcile its original send.",
+          });
+          settle(id, undefined);
+          return;
+        }
+        const replied =
+          whatsapp === "sent" ||
+          (await replyState(deps.inkbox, latest, dirname(deps.state.filePath))) !== "none";
+        if (replied) {
+          try {
+            await finish(latest, SILENT);
+          } catch (error) {
+            // Another owner has the turn now; its outcome is not ours to write.
+            if (String(error).includes("Durable turn lease was lost")) return;
+            const current = deps.state.getTurn(id);
+            if (current && !TERMINAL.has(current.state))
+              deps.state.updateTurn(id, {
+                state: "failed",
+                uncertainStage: "delivery",
+                executionFenced: true,
+                error: String(error),
+              });
+            deps.logger.warn("turn.reply_finish_failed", {
+              chatKey: turn.chatKey,
+              error: String(error),
+            });
+            settle(id, undefined, error);
+          }
+          return;
+        }
+      }
       if (
         !closing &&
         !leaseLost &&
@@ -1315,11 +1360,12 @@ export function createSessionManager(
         ["hydrating", "queued", "completed", "submitted"].includes(latest.state)
       ) {
         const retryCount = (latest.retryCount ?? 0) + 1;
-        if (retryCount > 5 && !retryableRead(err)) {
+        if ((retryCount > 5 || failureCode) && !retryableRead(err)) {
           deps.state.updateTurn(id, {
             retryCount,
             retryAt: undefined,
-            state: latest.companion ? "paused" : "failed",
+            state: latest.companion && !failureCode ? "paused" : "failed",
+            ...(failureCode ? { failureCode } : {}),
             // These persisted states precede the submission checkpoint. Keep
             // the failed receipt without blocking new, independently valid work.
             ...(["hydrating", "queued"].includes(latest.state) && !latest.uncertainStage
@@ -1342,7 +1388,8 @@ export function createSessionManager(
       }
       if (!closing && !leaseLost && latest && !TERMINAL.has(latest.state))
         deps.state.updateTurn(id, {
-          state: turn.companion ? "paused" : "failed",
+          state: turn.companion && !failureCode ? "paused" : "failed",
+          ...(failureCode ? { failureCode } : {}),
           error: String(err),
         });
       deps.logger.error("turn.failed", { chatKey: turn.chatKey, error: String(err) });
