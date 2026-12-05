@@ -471,6 +471,12 @@ inbound events. What it does:
   `gateway.a2aProgressIntervalSeconds` or
   `INKBOX_A2A_PROGRESS_INTERVAL_SECONDS`; use `0` to disable periodic updates.
   Progress stays in task history and does not start a separate requester turn.
+- **Computer events** (`computer.created`, `started`, `stopped`, `paused`,
+  `resumed`, `failed`, `deleted`) for the identity's computers, from a webhook
+  subscription or a hosted agent trigger, run in one session per computer,
+  keyed by `computer_id`, never in a contact's conversation. The turn names the
+  event, computer ID, state and failure category; the reply is not delivered.
+  The gateway does not subscribe to these events itself.
 - **Control commands** (whole-message): `/clear`, `/stop`, `/status`,
   `/health`, `/resume`, `/usage`.
 - **Voice** (on by default with the gateway): setup offers Inkbox Voice AI,

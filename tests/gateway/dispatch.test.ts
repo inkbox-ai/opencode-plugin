@@ -729,6 +729,41 @@ describe("dispatchEvent external providers", () => {
   });
 });
 
+describe("dispatchEvent computer events", () => {
+  it("runs one capture session per computer, apart from contact sessions", async () => {
+    const deps = makeDeps();
+    const computer = (eventType: string, data: Record<string, unknown>) =>
+      dispatchEvent(
+        deps,
+        event(eventType, { identity_id: "identity-1", agent_handle: "agent", ...data }),
+      );
+
+    await expect(
+      computer("computer.started", { computer_id: "computer-a", state: "running" }),
+    ).resolves.toBe(true);
+    await computer("computer.failed", {
+      computer_id: "computer-a",
+      state: "failed",
+      failure_category: "boot",
+    });
+    await computer("computer.started", { computer_id: "computer-b", state: "running" });
+    await computer("computer.started", { state: "running" });
+
+    const calls = vi.mocked(deps.sessions.runCapture).mock.calls;
+    expect(calls.map(([key]) => key)).toEqual([
+      "computer:computer-a",
+      "computer:computer-a",
+      "computer:computer-b",
+    ]);
+    expect(calls[1]?.[1]).toContain(
+      "[inkbox:computer event=computer.failed computer_id=computer-a state=failed failure_category=boot]",
+    );
+    expect(calls[1]?.[1]).toContain("Failure category: boot.");
+    expect(deps.contacts.resolve).not.toHaveBeenCalled();
+    expect(deps.sessions.handleInbound).not.toHaveBeenCalled();
+  });
+});
+
 describe("dispatchEvent call completion", () => {
   it("routes call.ended to hosted settlement and acknowledges the webhook", async () => {
     const onHostedCallEnded = vi.fn(async () => {});
