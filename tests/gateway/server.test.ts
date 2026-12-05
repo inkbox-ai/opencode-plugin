@@ -316,3 +316,22 @@ it("preserves distinct forwarded updates with the same object id", async () => {
   }
   expect(deps.onEvent).toHaveBeenCalledTimes(2);
 });
+
+it("dedupes computer events by event id across delivery attempts", async () => {
+  const onEvent = vi.fn(async () => true);
+  const url = await start(baseDeps({ onEvent, providers: [testProvider({ name: "inkbox" })] }));
+  const send = (requestId: string) =>
+    fetch(`${url}/webhook`, {
+      method: "POST",
+      headers: { ...WEBHOOK_HEADERS, "x-inkbox-request-id": requestId },
+      body: JSON.stringify({
+        id: "evt-computer",
+        event_type: "computer.failed",
+        data: { computer_id: "computer-1" },
+      }),
+    });
+  expect((await send("first")).status).toBe(200);
+  const retry = await send("retry");
+  expect(await retry.json()).toEqual({ deduped: true });
+  expect(onEvent).toHaveBeenCalledOnce();
+});
