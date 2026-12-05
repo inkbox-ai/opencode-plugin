@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.32 (unreleased)
+
+- Handle `computer.created`, `computer.started`, `computer.stopped`, `computer.paused`, `computer.resumed`, `computer.failed` and `computer.deleted` events, delivered by a webhook subscription or as a hosted agent trigger. Each computer has its own capture session, keyed on `data.computer_id`, so repeat events for one computer share history and never join a contact's conversation. The turn names the event, computer ID, state and failure category; the agent's text reply is not sent anywhere. Webhook subscriptions are unchanged.
+
 ## 0.2.31 (unreleased)
 
 - Report a hosted delivery whose turn ended because the model provider refused or could not serve it as failed with a code (`model_quota_exceeded`, `model_auth_failed` or `model_unavailable`) instead of uncertain. The turn's failure code is kept in the gateway journal across restarts. Failures that cannot be classified are reported as before.
