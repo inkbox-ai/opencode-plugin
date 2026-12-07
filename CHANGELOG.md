@@ -3,6 +3,7 @@
 ## 0.2.32 (unreleased)
 
 - Handle `computer.created`, `computer.started`, `computer.stopped`, `computer.paused`, `computer.resumed`, `computer.failed` and `computer.deleted` events, delivered by a webhook subscription or as a hosted agent trigger. Each computer has its own capture session, keyed on `data.computer_id`, so repeat events for one computer share history and never join a contact's conversation. The turn names the event, computer ID, state and failure category; the agent's text reply is not sent anywhere. A redelivered computer event with the same `id` is not run again. Webhook subscriptions are unchanged.
+- An event capture turn (computer, A2A update, external event or delivery-failure recovery) that arrives while the gateway is shutting down is refused instead of silently dropped, so a hosted delivery stays retryable rather than being reported completed with no turn.
 
 ## 0.2.31 (unreleased)
 
