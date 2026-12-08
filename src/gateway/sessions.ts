@@ -2174,6 +2174,7 @@ export function createSessionManager(
     },
 
     async runCapture(chatKey, text) {
+      if (closing) throw new Error("Gateway is closing; retry event delivery.");
       return this.runText(chatKey, frameCapture("event", text));
     },
 

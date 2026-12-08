@@ -104,9 +104,10 @@ export function createWebhookServer(deps: WebhookServerDeps): WebhookServer {
     const requestId = headers["x-inkbox-request-id"];
     const eventId =
       provider.name === "inkbox" &&
-      ["message.received", "text.received", "imessage.received", "call.ended"].includes(
+      (["message.received", "text.received", "imessage.received", "call.ended"].includes(
         String(parsed.event_type),
-      ) &&
+      ) ||
+        String(parsed.event_type).startsWith("computer.")) &&
       typeof parsed.id === "string"
         ? parsed.id
         : "";

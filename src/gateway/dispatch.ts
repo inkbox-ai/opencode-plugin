@@ -117,6 +117,7 @@ export async function dispatchEvent(deps: DispatchDeps, event: VerifiedEvent): P
   }
   const type = event.eventType ?? inferType(event.body);
   if (type?.startsWith("slack.")) return dispatchSlack(deps, event);
+  if (type?.startsWith("computer.")) return handleComputer(deps, type, event);
   switch (type) {
     case "message.received":
       return handleInbound(deps, "email", event);
@@ -150,6 +151,49 @@ export async function dispatchEvent(deps: DispatchDeps, event: VerifiedEvent): P
       deps.logger.info("dispatch.ignored", { type });
       return true;
   }
+}
+
+const COMPUTER_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+function markerField(v: unknown): string | undefined {
+  return (
+    str(v)
+      ?.replace(/[[\]\r\n]/g, " ")
+      .trim()
+      .slice(0, 64) || undefined
+  );
+}
+
+// Each computer gets its own capture session, apart from every contact's chat.
+function handleComputer(deps: DispatchDeps, type: string, event: VerifiedEvent): boolean {
+  const data = record(event.body.data);
+  const computerId = str(data?.computer_id);
+  const eventType = markerField(type);
+  if (!computerId || !COMPUTER_ID.test(computerId) || !eventType) {
+    deps.logger.info("dispatch.ignored", { type });
+    return true;
+  }
+  const state = markerField(data?.state);
+  const failure = markerField(data?.failure_category);
+  const marker = [`event=${eventType}`, `computer_id=${computerId}`];
+  const details = [`Computer ${computerId}: ${eventType}.`];
+  if (state) {
+    marker.push(`state=${state}`);
+    details.push(`State: ${state}.`);
+  }
+  if (failure) {
+    marker.push(`failure_category=${failure}`);
+    details.push(`Failure category: ${failure}.`);
+  }
+  const text = [
+    `[inkbox:computer ${marker.join(" ")}]`,
+    details.join(" "),
+    `This is a lifecycle notice for a computer you own. If no follow-up is needed, reply with exactly ${SILENT}.`,
+  ].join("\n");
+  void deps.sessions
+    .runCapture(`computer:${computerId}`, text)
+    .catch((err) => deps.logger.error("turn.dispatch_failed", { error: String(err) }));
+  return true;
 }
 
 function inferType(body: Record<string, unknown>): string | undefined {

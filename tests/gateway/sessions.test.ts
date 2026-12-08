@@ -12,6 +12,7 @@ import {
 } from "../../src/gateway/companion.js";
 import { createContactResolver } from "../../src/gateway/contacts.js";
 import { createNotifyOnce } from "../../src/gateway/dedup.js";
+import { DeliveryWork } from "../../src/gateway/delivery-work.js";
 import { dispatchEvent } from "../../src/gateway/dispatch.js";
 import {
   beginHostedSmsAttempt,
@@ -4918,3 +4919,52 @@ it.each([false, true])(
     }
   },
 );
+
+it("records a computer event before settling its delivery and refuses one during shutdown", async () => {
+  let work: DeliveryWork | undefined;
+  const d = makeManager(undefined, (deps) => {
+    work = new DeliveryWork(deps.state);
+    return createSessionManager({ ...deps, state: work.state });
+  });
+  if (!work) throw new Error("manager was not created");
+  const delivery = work;
+  d.setAutoComplete(false);
+  const sessions = {
+    ...d.mgr,
+    runCapture: async (key: string, text: string) => {
+      let result: string | undefined;
+      await delivery.track(async () => {
+        result = await d.mgr.runCapture(key, text);
+      });
+      return result;
+    },
+  };
+  const deps = {
+    config: d.config,
+    inkbox: d.inkbox as never,
+    state: d.state,
+    sessions,
+    contacts: { resolve: vi.fn(), chatKeyFor: vi.fn() },
+    notify: createNotifyOnce(),
+    logger: d.logger,
+  } as never;
+  const deliver = (id: string) =>
+    delivery.dispatch(id, () =>
+      dispatchEvent(deps, {
+        provider: "inkbox",
+        verified: true,
+        headers: {},
+        requestId: id,
+        eventType: "computer.failed",
+        body: { id, event_type: "computer.failed", data: { computer_id: "computer-1" } },
+      }),
+    );
+
+  expect(await deliver("evt-running")).toBe("pending");
+  expect(d.state.listTurns().map((turn) => turn.chatKey)).toEqual(["computer:computer-1"]);
+
+  d.mgr.freezeAdmission?.();
+  await deliver("evt-closing");
+  await vi.waitFor(() => expect(delivery.status("evt-closing")).toBe("uncertain"));
+  expect(d.state.listTurns()).toHaveLength(1);
+});
