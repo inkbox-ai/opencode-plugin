@@ -14,10 +14,13 @@ afterEach(() => {
   vi.unstubAllGlobals();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
-function harness(incoming = false) {
+function harness(incoming = false, env: NodeJS.ProcessEnv = {}) {
   const home = mkdtempSync(join(tmpdir(), "inkbox-opencode-remote-"));
   roots.push(home);
-  const config = resolveConfig({ gateway: { outboundApproval: "auto" } });
+  const config = resolveConfig(
+    { gateway: { outboundApproval: "auto" } },
+    { ...process.env, INKBOX_REMOTE_TOOLS_EXCLUDE: undefined, ...env },
+  );
   const client = {
     _apiKey: "synthetic",
     _baseUrl: "https://example.test",
@@ -176,6 +179,32 @@ describe("native remote relay", () => {
     expect(h.calls).toHaveLength(2);
     h.abort.abort();
     await expect(h.execute("inkbox_remote_tools", {})).rejects.toThrow();
+  });
+  it.each([undefined, "", " , "])(
+    "keeps the full catalog when no exclusion is set (%j)",
+    async (value) => {
+      const h = harness(false, { INKBOX_REMOTE_TOOLS_EXCLUDE: value });
+      expect((await h.execute("inkbox_remote_tools", {})).tools).toHaveLength(1);
+    },
+  );
+  it("hides excluded tools and refuses calls to them", async () => {
+    const h = harness(false, { INKBOX_REMOTE_TOOLS_EXCLUDE: " inkbox_synthetic , ,other " });
+    h.descriptors.push({ ...h.descriptors[0]!, name: "inkbox_kept" });
+    const listed = await h.execute("inkbox_remote_tools", {});
+    expect(listed.tools.map((tool: { name: string }) => tool.name)).toEqual(["inkbox_kept"]);
+    expect(
+      (await h.execute("inkbox_remote_tools", { name: "inkbox_synthetic" }, "named")).tools,
+    ).toEqual([]);
+    await expect(
+      h.execute("inkbox_remote_call", { name: "inkbox_synthetic", arguments: { text: "ok" } }),
+    ).rejects.toThrow("inkbox_synthetic is not available");
+    expect(h.calls).toHaveLength(0);
+    await h.execute(
+      "inkbox_remote_call",
+      { name: "inkbox_kept", arguments: { text: "ok" } },
+      "kept",
+    );
+    expect(h.calls.map((call) => call.name)).toContain("inkbox_kept");
   });
   it("refuses absent native identity and unknown authority", async () => {
     const h = harness();

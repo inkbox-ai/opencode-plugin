@@ -224,7 +224,9 @@ export class RemoteTools {
           identity: identity.id,
           journalPath: join(this.home, "remote-calls", hash(ctx.sessionID)),
         });
-        return { remote, tools: await remote.refresh({ signal: ctx.abort }) };
+        const tools = await remote.refresh({ signal: ctx.abort });
+        const excluded = new Set(this.config.remoteToolsExclude ?? []);
+        return { remote, tools: tools.filter((tool) => !excluded.has(tool.name)) };
       })();
       this.catalogs.set(key, pending);
     } else {
@@ -248,6 +250,8 @@ export class RemoteTools {
   ) {
     assertHostedToolAllowed(ctx.sessionID, local);
     if (!catalog.remote) throw new Error("Remote tools are unavailable for this identity.");
+    if (this.config.remoteToolsExclude?.includes(name))
+      throw new Error(`Inkbox tool ${name} is not available.`);
     const operation = this.operation(local, nativeArgs, ctx, source);
     if (this.config.outbound.allowedRecipients.length) {
       const descriptor = catalog.tools.find((tool) => tool.name === name);

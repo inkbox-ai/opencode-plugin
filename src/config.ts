@@ -198,6 +198,7 @@ export interface ResolvedConfig {
     approval: OutboundApproval;
     askTimeoutMs: number;
   };
+  remoteToolsExclude?: string[];
   gateway: ResolvedGatewayConfig;
 }
 
@@ -353,8 +354,16 @@ export function resolveConfig(
       approval,
       askTimeoutMs,
     },
+    remoteToolsExclude: csvEnv(env.INKBOX_REMOTE_TOOLS_EXCLUDE),
     gateway: resolveGatewayConfig(opts.gateway, env, identity, phoneVoiceStack),
   };
+}
+
+function csvEnv(value: string | undefined): string[] {
+  return (value ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
 function boolEnv(value: string | undefined): boolean | undefined {
