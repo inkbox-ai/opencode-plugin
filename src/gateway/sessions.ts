@@ -46,7 +46,7 @@ import {
   clearHostedSmsCapture,
   getHostedCall,
 } from "./hosted-call-registry.js";
-import { classifyModelFailure, ModelTurnError } from "./model-failure.js";
+import { classifyModelFailure, ModelTurnError, refusalReply } from "./model-failure.js";
 import { buildIdentitySystem, frameCapture, frameInbound, SILENT } from "./prompts.js";
 import { prepareReply, ReplyPreparationError, sentEmailReply } from "./reply.js";
 import { companionWakes, mentionsAgent, sameAuthor } from "./response-policy.js";
@@ -1063,7 +1063,9 @@ export function createSessionManager(
       if (last?.info?.error) {
         const message = `OpenCode turn failed: ${JSON.stringify(last.info.error).slice(0, 300)}`;
         const code = classifyModelFailure(last.info.error);
-        throw code ? new ModelTurnError(message, code) : new Error(message);
+        throw code
+          ? new ModelTurnError(message, code, refusalReply(last.info.error))
+          : new Error(message);
       }
       // A completed assistant step can still be followed by tool work or a
       // model retry. Keep the turn's side-effect guards until the final answer.
@@ -1330,9 +1332,20 @@ export function createSessionManager(
         const replied =
           whatsapp === "sent" ||
           (await replyState(deps.inkbox, latest, dirname(deps.state.filePath))) !== "none";
-        if (replied) {
+        // An account refusal is answered once through the durable reply path; the turn keeps its code.
+        const refusal =
+          !replied &&
+          err instanceof ModelTurnError &&
+          latest.kind === "normal" &&
+          latest.deliver &&
+          latest.replyTarget &&
+          !latest.companion
+            ? err.refusalReply
+            : undefined;
+        if (replied || refusal) {
           try {
-            await finish(latest, SILENT);
+            if (refusal) deps.state.updateTurn(id, { failureCode });
+            await finish(deps.state.getTurn(id) ?? latest, refusal ?? SILENT);
           } catch (error) {
             // Another owner has the turn now; its outcome is not ours to write.
             if (String(error).includes("Durable turn lease was lost")) return;

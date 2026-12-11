@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Inkbox, InkboxAPIError, InkboxConnectionError } from "@inkbox/sdk";
+import { Inkbox, InkboxAPIError, InkboxConnectionError, MODEL_REFUSAL_REPLIES } from "@inkbox/sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ResolvedConfig } from "../../src/config.js";
 import { defaultGatewayConfig } from "../../src/config.js";
@@ -29,6 +29,7 @@ import * as slackActivity from "../../src/slack-activity.js";
 import { VoiceNoteInbox } from "../../src/voice-notes.js";
 import { prepareWhatsApp, reserveWhatsAppIngress } from "../../src/whatsapp-native.js";
 import fixture from "../fixtures/companion-v1.json" with { type: "json" };
+import { REFUSALS, refusedError } from "../fixtures/model-refusals.js";
 
 const terminalReply = vi.hoisted(() => ({
   state: undefined as "accepted" | "uncertain" | undefined,
@@ -1462,6 +1463,52 @@ describe("capture turns", () => {
       await d.mgr.close();
       vi.useRealTimers();
     }
+  });
+
+  async function failedSmsTurn(error: unknown) {
+    vi.useFakeTimers();
+    const d = makeManager();
+    try {
+      const submit = d.opencode.session.promptAsync.getMockImplementation()!;
+      d.opencode.session.promptAsync.mockImplementation(async (o: any) => {
+        const result = await submit(o);
+        const last = d.messages.get(o.path.id)!.at(-1);
+        last.info.error = error;
+        last.parts = [];
+        return result;
+      });
+      const outcome = d.mgr.handleInbound(sms("hello")).catch((e) => e);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await outcome;
+      return {
+        texts: (d.identity.sendText.mock.calls as any[]).map((call) => call[0].text),
+        turn: d.state.listTurns()[0],
+      };
+    } finally {
+      await d.mgr.close();
+      vi.useRealTimers();
+    }
+  }
+
+  it.each(Object.keys(REFUSALS) as (keyof typeof REFUSALS)[])(
+    "answers a refused model call with the Inkbox reply (%s)",
+    async (reason) => {
+      const { texts, turn } = await failedSmsTurn(refusedError(reason));
+      expect(texts).toEqual([MODEL_REFUSAL_REPLIES[reason]]);
+      expect(turn).toMatchObject({ state: "delivered", failureCode: REFUSALS[reason][2] });
+    },
+  );
+
+  it.each([
+    { name: "APIError", data: { message: "Rate limit reached for requests", statusCode: 429 } },
+    {
+      name: "APIError",
+      data: { message: "Service Unavailable", statusCode: 503, responseBody: "upstream down" },
+    },
+  ])("keeps a rate limit or outage silent (%j)", async (error) => {
+    const { texts, turn } = await failedSmsTurn(error);
+    expect(texts).toEqual([]);
+    expect(turn).toMatchObject({ state: "failed", failureCode: "model_unavailable" });
   });
 
   it.each([

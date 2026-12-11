@@ -1,3 +1,4 @@
+import { MODEL_REFUSAL_REPLIES } from "@inkbox/sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { promoteAfterSend, recordBeforeSend } from "../../src/a2a-delegations.js";
 import {
@@ -8,6 +9,7 @@ import {
   waitForA2AProgressDrain,
 } from "../../src/a2a-progress.js";
 import { a2aAcknowledgementText, createA2AHandler } from "../../src/gateway/a2a.js";
+import { ModelTurnError } from "../../src/gateway/model-failure.js";
 import { createStateStore } from "../../src/gateway/state.js";
 
 function event() {
@@ -1689,6 +1691,47 @@ describe("createA2AHandler", () => {
       text: "The agent run failed before producing a result.",
     });
     expect(JSON.stringify(a2aReply.mock.calls)).not.toContain("secret detail");
+    await handler.close();
+  });
+
+  it("fails the task with the Inkbox reply when the model call was refused", async () => {
+    const state = createStateStore(
+      `${process.env.TMPDIR ?? "/tmp"}/opencode-a2a-${crypto.randomUUID()}`,
+    );
+    const a2aReply = vi.fn(async (_taskId: string, payload: any) => ({
+      state: payload.intent === "fail" ? "failed" : "working",
+    }));
+    const base = failingA2ARun(state, { markFailed: true, error: "unused" });
+    const runA2A = vi.fn(async (...args: Parameters<typeof base>) => {
+      await base(...args).catch(() => {});
+      throw new ModelTurnError(
+        "OpenCode turn failed: payment required: spending_limit_reached",
+        "model_quota_exceeded",
+        MODEL_REFUSAL_REPLIES.spending_limit_reached,
+      );
+    });
+    const handler = createA2AHandler({
+      inkbox: {
+        getIdentity: vi.fn(async () => ({
+          id: "identity-1",
+          a2aTask: vi.fn(async () => taskSnapshot()),
+          a2aReply,
+        })),
+        getClient: vi.fn(),
+      } as any,
+      sessions: { runA2A, abortA2A: vi.fn(async () => true) } as any,
+      state,
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    });
+
+    await handler.handle(event());
+    await vi.waitFor(() =>
+      expect((state.read().a2aTasks as any)["task-1:message-1"].state).toBe("finalized"),
+    );
+    expect(a2aReply).toHaveBeenCalledWith("task-1", {
+      intent: "fail",
+      text: MODEL_REFUSAL_REPLIES.spending_limit_reached,
+    });
     await handler.close();
   });
 

@@ -10,6 +10,7 @@ import {
 } from "../a2a-progress.js";
 import type { InkboxRuntime } from "../client.js";
 import type { ResolvedConfig } from "../config.js";
+import { ModelTurnError } from "./model-failure.js";
 import type { StateStore } from "./state.js";
 import type { GatewayLogger, SessionManager, VerifiedEvent } from "./types.js";
 
@@ -767,7 +768,7 @@ export function createA2AHandler(deps: {
           throw error;
         deps.logger.error("a2a.turn_failed", { taskId, error: String(error) });
         intent = "fail";
-        reply = RUN_FAILED_REASON;
+        reply = (error instanceof ModelTurnError && error.refusalReply) || RUN_FAILED_REASON;
       }
       if (closing || settlingTasks.has(taskId)) return;
       if (

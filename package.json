@@ -64,7 +64,7 @@
     "opencode": ">=1.17.18 <2.0.0 || >=2.0.26 <2.1.0"
   },
   "dependencies": {
-    "@inkbox/sdk": ">=0.7.41 <1.0.0",
+    "@inkbox/sdk": ">=0.7.54 <1.0.0",
     "@opencode-ai/sdk": ">=1.17.18 <1.19.0",
     "@opencode/client": "2.0.26",
     "@opencode/plugin": "2.0.26",
@@ -92,7 +92,7 @@
   "packageManager": "pnpm@10.28.0",
   "pnpm": {
     "overrides": {
-      "@inkbox/sdk": "github:inkbox-ai/inkbox#dbcc15ccd2304e6104e6dd5286155d923698294e&path:/sdk/typescript"
+      "@inkbox/sdk": "github:inkbox-ai/inkbox#206d3e19a58bdf1a7a5e2dc74584e6f911322779&path:/sdk/typescript"
     }
   }
 }

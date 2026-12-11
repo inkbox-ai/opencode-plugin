@@ -189,6 +189,17 @@ it("reports a classified model failure with its code across a reopen", async () 
   expect(reopened.status("quota")).toEqual({ state: "failed", code: "model_quota_exceeded" });
   expect(reopened.activity()).toEqual({ pending: 0, uncertain: 1 });
 });
+it("settles a refusal answered with a reply as failed with its code", async () => {
+  const { work } = setup();
+  await work.dispatch("refused", async () => {
+    await work.track(async () => {
+      work.state.saveTurn(turn("refused"));
+      work.state.updateTurn("refused", { state: "delivered", failureCode: "model_auth_failed" });
+    });
+    return true;
+  });
+  expect(work.status("refused")).toEqual({ state: "failed", code: "model_auth_failed" });
+});
 it("keeps a classified failure pending until its other work settles", async () => {
   const { work, store } = setup();
   await work.dispatch("event", async () => {

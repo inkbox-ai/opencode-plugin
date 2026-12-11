@@ -1,5 +1,24 @@
+import { MODEL_REFUSAL_REPLIES } from "@inkbox/sdk";
 import { describe, expect, it } from "vitest";
-import { classifyModelFailure } from "../../src/gateway/model-failure.js";
+import { classifyModelFailure, refusalReply } from "../../src/gateway/model-failure.js";
+import { REFUSALS, refusedError } from "../fixtures/model-refusals.js";
+
+describe("refusalReply", () => {
+  it.each(Object.keys(REFUSALS) as (keyof typeof REFUSALS)[])(
+    "returns the Inkbox reply and code for %s",
+    (reason) => {
+      expect(refusalReply(refusedError(reason))).toBe(MODEL_REFUSAL_REPLIES[reason]);
+      expect(classifyModelFailure(refusedError(reason))).toBe(REFUSALS[reason][2]);
+    },
+  );
+  it("returns nothing for a rate limit or an outage", () => {
+    for (const error of [
+      { name: "APIError", data: { message: "Rate limit reached", statusCode: 429 } },
+      { name: "APIError", data: { message: "Service Unavailable", statusCode: 503 } },
+    ])
+      expect(refusalReply(error)).toBeUndefined();
+  });
+});
 
 describe("classifyModelFailure", () => {
   it.each([
