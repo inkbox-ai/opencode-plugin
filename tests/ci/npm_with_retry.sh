@@ -17,16 +17,6 @@ elif [ "${1:-}" = "install" ] && [[ " $* " != *" -g "* ]]; then
     case "$arg" in --no-save|--package-lock=false) continue ;; esac
     packages+=("$arg")
   done
-  # Explicit compatibility jobs replace the source override in their disposable checkout.
-  node --input-type=module - "${packages[@]}" <<'JS'
-import {readFileSync, writeFileSync} from 'node:fs';
-const sdk = process.argv.slice(2).find(arg => arg.startsWith('@inkbox/sdk@'));
-if (sdk) {
-  const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
-  pkg.pnpm.overrides['@inkbox/sdk'] = sdk.slice('@inkbox/sdk@'.length);
-  writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
-}
-JS
   command=(pnpm add --ignore-scripts "${packages[@]}")
 fi
 

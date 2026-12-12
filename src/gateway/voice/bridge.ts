@@ -15,6 +15,7 @@ import {
   describeContacts,
   type ResolvedContact,
 } from "../contacts.js";
+import { senderAllowed } from "../dispatch.js";
 import type { GatewayLogger, SessionManager } from "../types.js";
 import { callAudioFormat } from "./audio.js";
 import { buildVoiceGreeting, buildVoiceInstructions, type CallMeta } from "./instructions.js";
@@ -98,6 +99,15 @@ export function createCallBridge(
     // Resolve who is on this call — counterparty, contact card, own identity —
     // BEFORE choosing a mode, so voice instructions carry the full picture.
     const meta = await resolveCallParties(ctx);
+    if (
+      meta.direction === "inbound" &&
+      !senderAllowed(ctx.from, meta.contact.contactId, deps.config.gateway)
+    ) {
+      deps.logger.info("call.caller_not_allowed", { callId: ctx.callId });
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      socket.destroy();
+      return;
+    }
 
     // Decide the mode by actually trying OpenAI first (when enabled), so the
     // upgrade headers reflect a mode that will work. Transient API errors get

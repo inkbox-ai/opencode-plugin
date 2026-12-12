@@ -279,6 +279,7 @@ export async function startGateway(opts: StartGatewayOptions): Promise<GatewayHa
     contacts,
     sessions,
     logger,
+    senderAllowed: (from, contactId) => senderAllowed(from, contactId, g),
   });
 
   // Voice turns run directly (runText → spoken reply), so the call bridge

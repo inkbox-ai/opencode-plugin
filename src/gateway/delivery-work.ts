@@ -181,7 +181,8 @@ export class DeliveryWork {
     for (const id of receipt.turns) {
       const turn = turns[id];
       if (!turn || turn.uncertainStage) return "uncertain";
-      if (turn.state === "failed") {
+      // A refusal answered with a reply still settles as the refusal.
+      if (turn.state === "failed" || turn.failureCode) {
         if (!failedTurn || (failedTurn.failureCode && !turn.failureCode)) failedTurn = turn;
       } else if (
         !["delivered", "interrupted", "context_only"].includes(turn.state) &&
