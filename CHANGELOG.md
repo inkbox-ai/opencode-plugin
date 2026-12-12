@@ -6,6 +6,7 @@
 
 - Add `INKBOX_REMOTE_TOOLS_EXCLUDE`, a comma-separated list of remote Inkbox tool names to hide. `inkbox_remote_tools` leaves listed tools out, and `inkbox_remote_call` and the contact compatibility tools refuse them. Unset or empty keeps the full catalog.
 - When `INKBOX_HOSTED_MODE=1`, list `inkbox_schedule_create`, `inkbox_schedules_list`, `inkbox_schedule_update` and `inkbox_schedule_delete` as tools, so the agent can manage its own schedules without looking them up through `inkbox_remote_tools`. Each write carries an idempotency key derived from its tool call, so a retried call is applied once.
+- A schedule create, update or delete sent through `inkbox_remote_call` without an `idempotency_key` gets one derived from its tool call, as the direct schedule tools do. Previously the call was refused before it was sent.
 
 ### Changed
 

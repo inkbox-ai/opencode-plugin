@@ -58,6 +58,11 @@ const timing = z.object({
     .optional()
     .describe("IANA time zone, such as America/New_York. Required for `cron`."),
 });
+const SCHEDULE_WRITES = new Set([
+  "inkbox_schedule_create",
+  "inkbox_schedule_update",
+  "inkbox_schedule_delete",
+]);
 // Listed as ordinary tools for a hosted agent, so it can manage its schedules without a catalog lookup.
 const SCHEDULE_TOOLS = {
   inkbox_schedule_create: {
@@ -350,6 +355,9 @@ export class RemoteTools {
     if (this.config.remoteToolsExclude?.includes(name))
       throw new Error(`Inkbox tool ${name} is not available.`);
     const operation = this.operation(local, nativeArgs, ctx, source);
+    // A schedule write needs an idempotency key; one derived from the native call lands a retry once.
+    if (SCHEDULE_WRITES.has(name) && args.idempotency_key === undefined)
+      args = { ...args, idempotency_key: operation };
     if (this.config.outbound.allowedRecipients.length) {
       const descriptor = catalog.tools.find((tool) => tool.name === name);
       if (descriptor?.annotations?.readOnlyHint !== true) {
