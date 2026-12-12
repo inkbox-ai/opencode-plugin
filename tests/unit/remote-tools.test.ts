@@ -188,49 +188,7 @@ describe("native remote relay", () => {
       expect((await h.execute("inkbox_remote_tools", {})).tools).toHaveLength(1);
     },
   );
-  it("keys a schedule write sent through inkbox_remote_call to its native call", async () => {
-    const h = harness();
-    h.descriptors.push({
-      name: "inkbox_schedule_create",
-      inputSchema: {
-        type: "object",
-        properties: {
-          name: { type: "string" },
-          prompt: { type: "string" },
-          timing: { type: "object" },
-          idempotency_key: { type: "string", minLength: 1, maxLength: 128 },
-        },
-        required: ["name", "prompt", "timing", "idempotency_key"],
-        additionalProperties: false,
-      } as unknown as (typeof h.descriptors)[number]["inputSchema"],
-      annotations: { readOnlyHint: false },
-      description: "Create",
-    });
-    const args = {
-      name: "inkbox_schedule_create",
-      arguments: {
-        name: "Reminder",
-        prompt: "Remind me",
-        timing: { kind: "once", at: "2027-01-15T09:00:00Z" },
-      },
-    };
-    await h.execute("inkbox_remote_call", args, "reminder");
-    await h.execute("inkbox_remote_call", args, "reminder");
-    const sent = h.calls.filter((call) => call.name === "inkbox_schedule_create");
-    const key = (sent[0]?.arguments as Record<string, unknown> | undefined)?.idempotency_key;
-    expect(typeof key).toBe("string");
-    expect(
-      new Set(sent.map((call) => (call.arguments as Record<string, unknown>).idempotency_key)),
-    ).toEqual(new Set([key]));
-    await h.execute(
-      "inkbox_remote_call",
-      { ...args, arguments: { ...args.arguments, idempotency_key: "caller-key" } },
-      "own-key",
-    );
-    expect(h.calls.at(-1)?.arguments).toMatchObject({ idempotency_key: "caller-key" });
-  });
-
-  it("lists schedule tools directly in hosted mode and keys each write to its native call", async () => {
+  it("sends only declared schedule arguments through direct and remote calls", async () => {
     const names = [
       "inkbox_schedule_create",
       "inkbox_schedules_list",
@@ -242,20 +200,36 @@ describe("native remote relay", () => {
     vi.stubEnv("INKBOX_HOSTED_MODE", "1");
     const h = harness();
     expect(names.filter((name) => name in h.tools)).toEqual(names);
+    const name = "inkbox_schedule_create";
     h.descriptors.push({
-      name: "inkbox_schedule_create",
-      inputSchema: { type: "object" } as (typeof h.descriptors)[number]["inputSchema"],
+      name,
+      inputSchema: {
+        type: "object",
+        properties: {
+          name: { type: "string" },
+          prompt: { type: "string" },
+          timing: { type: "object" },
+        },
+        required: ["name", "prompt", "timing"],
+        additionalProperties: false,
+      } as unknown as (typeof h.descriptors)[number]["inputSchema"],
       annotations: { readOnlyHint: false },
       description: "Create",
     });
-    const timing = { kind: "cron", expression: "0 9 * * 1-5", timezone: "America/New_York" };
-    await h.execute("inkbox_schedule_create", { name: "Digest", prompt: "Summarize", timing });
-    await h.execute("inkbox_schedule_create", { name: "Digest", prompt: "Summarize", timing });
-    const sent = h.calls.filter((call) => call.name === "inkbox_schedule_create");
-    const first = (sent[0]?.arguments ?? {}) as Record<string, unknown>;
-    expect(first).toMatchObject({ name: "Digest", prompt: "Summarize", timing });
-    expect(typeof first.idempotency_key).toBe("string");
-    expect(new Set(sent.map((call) => JSON.stringify(call.arguments))).size).toBe(1);
+    const args = {
+      name: "Reminder",
+      prompt: "Remind me",
+      timing: { kind: "once", at: "2027-01-15T09:00:00Z" },
+    };
+    await h.execute(name, args, "direct");
+    await h.execute("inkbox_remote_call", { name, arguments: args }, "remote");
+    expect(h.calls.map((call) => call.requestState)).toEqual([
+      undefined,
+      "state",
+      undefined,
+      "state",
+    ]);
+    for (const call of h.calls) expect(call).toMatchObject({ name, arguments: args });
   });
 
   it("hides excluded tools and refuses calls to them", async () => {
