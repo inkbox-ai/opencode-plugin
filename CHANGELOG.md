@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.33 (unreleased)
+
+### Added
+
+- Add `INKBOX_REMOTE_TOOLS_EXCLUDE`, a comma-separated list of remote Inkbox tool names to hide. `inkbox_remote_tools` leaves listed tools out, and `inkbox_remote_call` and the contact compatibility tools refuse them. Unset or empty keeps the full catalog.
+- When `INKBOX_HOSTED_MODE=1`, list `inkbox_schedule_create`, `inkbox_schedules_list`, `inkbox_schedule_update` and `inkbox_schedule_delete` as tools, so the agent can manage its own schedules without looking them up through `inkbox_remote_tools`.
+
+### Changed
+
+- When Inkbox refuses a model call for an account reason (`included_credits_unavailable`, `included_credits_exhausted`, `spending_limit_reached`, `model_capacity_reserved`, `customer_model_key_rejected` or `customer_credits_exhausted`), reply to the sender once with the matching message from the Inkbox SDK, saying the agent can't reply and what its owner needs to do. An inbound A2A task fails with that message instead of the generic reason. The turn and any hosted delivery still settle as failed, with `model_auth_failed` for a rejected key and `model_quota_exceeded` for every other reason. Other model failures are unchanged, and error text is never sent.
+- Require Inkbox SDK 0.7.54.
+
+### Fixed
+
+- Inbound calls now honor the inbound allowlist. When `allowedInboundContactIds` or `allowedUsers` is in effect, an inbound call from a caller it does not admit is refused before the call is answered or a realtime bridge opens, and a caller with no number is refused. Post-call work for a Voice AI call from such a caller is skipped. Outbound calls, and deployments without an allowlist or with `allowAllUsers` (and no contact allowlist), are unchanged. Thanks to Jay Joshi for the report that led to this fix.
+
 ## 0.2.32 (unreleased)
 
 - Handle `computer.created`, `computer.started`, `computer.stopped`, `computer.paused`, `computer.resumed`, `computer.failed` and `computer.deleted` events, delivered by a webhook subscription or as a hosted agent trigger. Each computer has its own capture session, keyed on `data.computer_id`, so repeat events for one computer share history and never join a contact's conversation. The turn names the event, computer ID, state and failure category; the agent's text reply is not sent anywhere. A redelivered computer event with the same `id` is not run again. Webhook subscriptions are unchanged.

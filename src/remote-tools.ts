@@ -21,6 +21,83 @@ const aliases: Record<string, string> = {
   inkbox_delete_contact: "inkbox_contact_delete",
 };
 type NativeContext = ToolContext & { callID?: string };
+const revision = z
+  .number()
+  .int()
+  .nonnegative()
+  .describe("The schedule's `revision` from inkbox_schedules_list; a stale value is refused.");
+const timing = z.object({
+  kind: z
+    .enum(["once", "interval", "cron"])
+    .describe(
+      "`once` runs at `at`; `interval` repeats every `seconds`; `cron` follows `expression`.",
+    ),
+  at: z
+    .string()
+    .optional()
+    .describe("For `once`: ISO 8601 time with a UTC offset, such as 2027-01-15T09:00:00-05:00."),
+  seconds: z
+    .number()
+    .int()
+    .min(60)
+    .max(31_536_000)
+    .optional()
+    .describe("For `interval`: seconds between runs, at least 60."),
+  expression: z
+    .string()
+    .min(1)
+    .max(128)
+    .optional()
+    .describe(
+      "For `cron`: five-field cron expression, such as `0 9 * * 1-5` for weekdays at 9:00.",
+    ),
+  timezone: z
+    .string()
+    .min(1)
+    .max(64)
+    .optional()
+    .describe("IANA time zone, such as America/New_York. Required for `cron`."),
+});
+// Listed as ordinary tools for a hosted agent, so it can manage its schedules without a catalog lookup.
+const SCHEDULE_TOOLS = {
+  inkbox_schedule_create: {
+    description:
+      "Schedule a prompt for this agent to run once, on an interval, or on a cron expression.",
+    args: {
+      name: z.string().min(1).max(200).describe("Short name shown in the schedule list."),
+      prompt: z.string().min(1).max(4096).describe("Instructions the agent runs each time."),
+      timing,
+      enabled: z.boolean().optional().describe("Set false to create the schedule paused."),
+    },
+  },
+  inkbox_schedules_list: {
+    description:
+      "List this agent's schedules with their prompt, timing, next run and current revision.",
+    args: {
+      after: z.string().optional().describe("`next_cursor` from the previous page."),
+      limit: z.number().int().min(1).max(100).optional(),
+    },
+  },
+  inkbox_schedule_update: {
+    description:
+      "Change a schedule's name, prompt or timing, or pause or resume it. Omitted fields keep their values.",
+    args: {
+      schedule_id: z.string().describe("Schedule id from inkbox_schedules_list."),
+      expected_revision: revision,
+      name: z.string().min(1).max(200).optional(),
+      prompt: z.string().min(1).max(4096).optional(),
+      timing: timing.optional(),
+      enabled: z.boolean().optional().describe("false pauses the schedule; true resumes it."),
+    },
+  },
+  inkbox_schedule_delete: {
+    description: "Delete one of this agent's schedules.",
+    args: {
+      schedule_id: z.string().describe("Schedule id from inkbox_schedules_list."),
+      expected_revision: revision,
+    },
+  },
+} satisfies Record<string, Pick<ToolDefinition, "description" | "args">>;
 type Binding = { parentID: string; turn?: DurableTurn; validate(): Promise<void> };
 type Catalog = { remote?: RemoteMcp; tools: RemoteTool[]; held?: boolean };
 
@@ -70,8 +147,25 @@ export class RemoteTools {
         },
       };
     }
+    const schedules: Record<string, ToolDefinition> = {};
+    if (process.env.INKBOX_HOSTED_MODE === "1") {
+      for (const [name, definition] of Object.entries(SCHEDULE_TOOLS)) {
+        schedules[name] = {
+          ...definition,
+          execute: async (args: Record<string, unknown>, context) => {
+            const source = await this.binding(context);
+            const catalog = await this.catalog(context, source);
+            const values = Object.fromEntries(
+              Object.entries(args).filter(([, value]) => value !== undefined),
+            );
+            return this.result(await this.call(name, name, values, args, context, source, catalog));
+          },
+        };
+      }
+    }
     return {
       ...tools,
+      ...schedules,
       inkbox_remote_tools: {
         description:
           "Read the current Inkbox tool catalog with complete JSON schemas and annotations. Use the exact discovered schema before calling a remote tool.",
@@ -224,7 +318,9 @@ export class RemoteTools {
           identity: identity.id,
           journalPath: join(this.home, "remote-calls", hash(ctx.sessionID)),
         });
-        return { remote, tools: await remote.refresh({ signal: ctx.abort }) };
+        const tools = await remote.refresh({ signal: ctx.abort });
+        const excluded = new Set(this.config.remoteToolsExclude ?? []);
+        return { remote, tools: tools.filter((tool) => !excluded.has(tool.name)) };
       })();
       this.catalogs.set(key, pending);
     } else {
@@ -248,6 +344,8 @@ export class RemoteTools {
   ) {
     assertHostedToolAllowed(ctx.sessionID, local);
     if (!catalog.remote) throw new Error("Remote tools are unavailable for this identity.");
+    if (this.config.remoteToolsExclude?.includes(name))
+      throw new Error(`Inkbox tool ${name} is not available.`);
     const operation = this.operation(local, nativeArgs, ctx, source);
     if (this.config.outbound.allowedRecipients.length) {
       const descriptor = catalog.tools.find((tool) => tool.name === name);

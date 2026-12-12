@@ -12,12 +12,16 @@ import { RemoteTools } from "../../src/remote-tools.js";
 const roots: string[] = [];
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
-function harness(incoming = false) {
+function harness(incoming = false, env: NodeJS.ProcessEnv = {}) {
   const home = mkdtempSync(join(tmpdir(), "inkbox-opencode-remote-"));
   roots.push(home);
-  const config = resolveConfig({ gateway: { outboundApproval: "auto" } });
+  const config = resolveConfig(
+    { gateway: { outboundApproval: "auto" } },
+    { ...process.env, INKBOX_REMOTE_TOOLS_EXCLUDE: undefined, ...env },
+  );
   const client = {
     _apiKey: "synthetic",
     _baseUrl: "https://example.test",
@@ -176,6 +180,76 @@ describe("native remote relay", () => {
     expect(h.calls).toHaveLength(2);
     h.abort.abort();
     await expect(h.execute("inkbox_remote_tools", {})).rejects.toThrow();
+  });
+  it.each([undefined, "", " , "])(
+    "keeps the full catalog when no exclusion is set (%j)",
+    async (value) => {
+      const h = harness(false, { INKBOX_REMOTE_TOOLS_EXCLUDE: value });
+      expect((await h.execute("inkbox_remote_tools", {})).tools).toHaveLength(1);
+    },
+  );
+  it("sends only declared schedule arguments through direct and remote calls", async () => {
+    const names = [
+      "inkbox_schedule_create",
+      "inkbox_schedules_list",
+      "inkbox_schedule_update",
+      "inkbox_schedule_delete",
+    ];
+    vi.stubEnv("INKBOX_HOSTED_MODE", "");
+    expect(names.filter((name) => name in harness().tools)).toEqual([]);
+    vi.stubEnv("INKBOX_HOSTED_MODE", "1");
+    const h = harness();
+    expect(names.filter((name) => name in h.tools)).toEqual(names);
+    const name = "inkbox_schedule_create";
+    h.descriptors.push({
+      name,
+      inputSchema: {
+        type: "object",
+        properties: {
+          name: { type: "string" },
+          prompt: { type: "string" },
+          timing: { type: "object" },
+        },
+        required: ["name", "prompt", "timing"],
+        additionalProperties: false,
+      } as unknown as (typeof h.descriptors)[number]["inputSchema"],
+      annotations: { readOnlyHint: false },
+      description: "Create",
+    });
+    const args = {
+      name: "Reminder",
+      prompt: "Remind me",
+      timing: { kind: "once", at: "2027-01-15T09:00:00Z" },
+    };
+    await h.execute(name, args, "direct");
+    await h.execute("inkbox_remote_call", { name, arguments: args }, "remote");
+    expect(h.calls.map((call) => call.requestState)).toEqual([
+      undefined,
+      "state",
+      undefined,
+      "state",
+    ]);
+    for (const call of h.calls) expect(call).toMatchObject({ name, arguments: args });
+  });
+
+  it("hides excluded tools and refuses calls to them", async () => {
+    const h = harness(false, { INKBOX_REMOTE_TOOLS_EXCLUDE: " inkbox_synthetic , ,other " });
+    h.descriptors.push({ ...h.descriptors[0]!, name: "inkbox_kept" });
+    const listed = await h.execute("inkbox_remote_tools", {});
+    expect(listed.tools.map((tool: { name: string }) => tool.name)).toEqual(["inkbox_kept"]);
+    expect(
+      (await h.execute("inkbox_remote_tools", { name: "inkbox_synthetic" }, "named")).tools,
+    ).toEqual([]);
+    await expect(
+      h.execute("inkbox_remote_call", { name: "inkbox_synthetic", arguments: { text: "ok" } }),
+    ).rejects.toThrow("inkbox_synthetic is not available");
+    expect(h.calls).toHaveLength(0);
+    await h.execute(
+      "inkbox_remote_call",
+      { name: "inkbox_kept", arguments: { text: "ok" } },
+      "kept",
+    );
+    expect(h.calls.map((call) => call.name)).toContain("inkbox_kept");
   });
   it("refuses absent native identity and unknown authority", async () => {
     const h = harness();

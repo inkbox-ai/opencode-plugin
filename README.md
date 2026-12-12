@@ -387,6 +387,7 @@ mirror so `doctor` can report configuration drift.
 | `outbound.approval` | — | `"ask"` (default) / `"allowlist"` / `"auto"` |
 | `outbound.allowedRecipients` | — | Exact-match recipient allowlist |
 | `outbound.askTimeoutMs` | — | Approval prompt timeout (default 300000) |
+| — | `INKBOX_REMOTE_TOOLS_EXCLUDE` | Comma-separated remote Inkbox tool names to hide. `inkbox_remote_tools` leaves them out, and `inkbox_remote_call` refuses them. Unset or empty keeps the full catalog |
 
 `apiKey`, `identity`, `baseUrl`, and `signingKey` resolve in order: plugin
 option → env var → `~/.inkbox/config`.

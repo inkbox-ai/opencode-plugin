@@ -1,10 +1,11 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Inkbox, InkboxAPIError, InkboxConnectionError } from "@inkbox/sdk";
+import { Inkbox, InkboxAPIError, InkboxConnectionError, MODEL_REFUSAL_REPLIES } from "@inkbox/sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ResolvedConfig } from "../../src/config.js";
 import { defaultGatewayConfig } from "../../src/config.js";
+import { createA2AHandler } from "../../src/gateway/a2a.js";
 import {
   COMPANION_MAX_BYTES,
   type CompanionTurn,
@@ -29,6 +30,7 @@ import * as slackActivity from "../../src/slack-activity.js";
 import { VoiceNoteInbox } from "../../src/voice-notes.js";
 import { prepareWhatsApp, reserveWhatsAppIngress } from "../../src/whatsapp-native.js";
 import fixture from "../fixtures/companion-v1.json" with { type: "json" };
+import { REFUSALS, refusedError } from "../fixtures/model-refusals.js";
 
 const terminalReply = vi.hoisted(() => ({
   state: undefined as "accepted" | "uncertain" | undefined,
@@ -1462,6 +1464,133 @@ describe("capture turns", () => {
       await d.mgr.close();
       vi.useRealTimers();
     }
+  });
+
+  async function failedA2ATask(error: unknown) {
+    const d = makeManager();
+    const submit = d.opencode.session.promptAsync.getMockImplementation()!;
+    d.opencode.session.promptAsync.mockImplementation(async (o: any) => {
+      const result = await submit(o);
+      const last = d.messages.get(o.path.id)!.at(-1);
+      last.info.error = error;
+      last.parts = [];
+      return result;
+    });
+    let state = "submitted";
+    const a2aReply = vi.fn(async (_taskId: string, payload: { intent: string; text: string }) => {
+      if (payload.intent === "fail") state = "failed";
+      return { state };
+    });
+    const handler = createA2AHandler({
+      inkbox: {
+        getIdentity: vi.fn(async () => ({
+          id: "identity-1",
+          a2aTask: vi.fn(async () => ({
+            id: "task-1",
+            contextId: "context-1",
+            state,
+            messages: [{ role: "ROLE_CALLER", messageId: "message-1", parts: [{ text: "task" }] }],
+          })),
+          a2aReply,
+        })),
+        getClient: vi.fn(),
+      } as any,
+      sessions: d.mgr,
+      state: d.state,
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    });
+    try {
+      await handler.handle({
+        provider: "inkbox",
+        verified: true,
+        eventType: "a2a.task.created",
+        body: {
+          id: "evt-1",
+          data: {
+            task_id: "task-1",
+            context_id: "context-1",
+            state: "submitted",
+            message_id: "message-1",
+            caller: { handle: "caller" },
+            parts: [{ text: "Investigate." }],
+          },
+        },
+      } as any);
+      await vi.waitFor(
+        () => expect(a2aReply.mock.calls.some(([, reply]) => reply.intent === "fail")).toBe(true),
+        { timeout: 5_000 },
+      );
+      return a2aReply.mock.calls
+        .filter(([, reply]) => reply.intent === "fail")
+        .map(([, reply]) => reply);
+    } finally {
+      await handler.close();
+      await d.mgr.close();
+    }
+  }
+
+  it.each(Object.keys(REFUSALS) as (keyof typeof REFUSALS)[])(
+    "fails a refused A2A task with the Inkbox reply (%s)",
+    async (reason) => {
+      expect(await failedA2ATask(refusedError(reason))).toEqual([
+        { intent: "fail", text: MODEL_REFUSAL_REPLIES[reason] },
+      ]);
+    },
+  );
+
+  it("keeps the generic A2A failure reason for a rate limit", async () => {
+    expect(
+      await failedA2ATask({
+        name: "APIError",
+        data: { message: "Rate limit reached for requests", statusCode: 429 },
+      }),
+    ).toEqual([{ intent: "fail", text: "The agent run failed before producing a result." }]);
+  });
+
+  async function failedSmsTurn(error: unknown) {
+    vi.useFakeTimers();
+    const d = makeManager();
+    try {
+      const submit = d.opencode.session.promptAsync.getMockImplementation()!;
+      d.opencode.session.promptAsync.mockImplementation(async (o: any) => {
+        const result = await submit(o);
+        const last = d.messages.get(o.path.id)!.at(-1);
+        last.info.error = error;
+        last.parts = [];
+        return result;
+      });
+      const outcome = d.mgr.handleInbound(sms("hello")).catch((e) => e);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await outcome;
+      return {
+        texts: (d.identity.sendText.mock.calls as any[]).map((call) => call[0].text),
+        turn: d.state.listTurns()[0],
+      };
+    } finally {
+      await d.mgr.close();
+      vi.useRealTimers();
+    }
+  }
+
+  it.each(Object.keys(REFUSALS) as (keyof typeof REFUSALS)[])(
+    "answers a refused model call with the Inkbox reply (%s)",
+    async (reason) => {
+      const { texts, turn } = await failedSmsTurn(refusedError(reason));
+      expect(texts).toEqual([MODEL_REFUSAL_REPLIES[reason]]);
+      expect(turn).toMatchObject({ state: "delivered", failureCode: REFUSALS[reason][2] });
+    },
+  );
+
+  it.each([
+    { name: "APIError", data: { message: "Rate limit reached for requests", statusCode: 429 } },
+    {
+      name: "APIError",
+      data: { message: "Service Unavailable", statusCode: 503, responseBody: "upstream down" },
+    },
+  ])("keeps a rate limit or outage silent (%j)", async (error) => {
+    const { texts, turn } = await failedSmsTurn(error);
+    expect(texts).toEqual([]);
+    expect(turn).toMatchObject({ state: "failed", failureCode: "model_unavailable" });
   });
 
   it.each([

@@ -51,6 +51,8 @@ export interface HostedCallCompletionDeps {
   sessions: SessionManager;
   logger: GatewayLogger;
   sleep?: (ms: number) => Promise<void>;
+  /** The inbound sender policy; an inbound call from a disallowed caller gets no post-call turn. */
+  senderAllowed?: (from: string, contactId: string | undefined) => boolean;
 }
 
 const PRE_DISPATCH_RETRY_DELAYS_MS = [250, 1_000] as const;
@@ -150,6 +152,23 @@ export function createHostedCallCompletion(deps: HostedCallCompletionDeps) {
       }
       const remote = String(call.remotePhoneNumber ?? "").trim();
       const contact = remote ? await deps.contacts.resolve(remote) : {};
+      if (
+        call.direction !== "outbound" &&
+        deps.senderAllowed &&
+        !deps.senderAllowed(remote, contact.contactId)
+      ) {
+        saveHostedCall({
+          identityId,
+          callId: eventCall.id,
+          eventId: event.id,
+          state: "completed",
+          outcome: "caller_not_allowed",
+          retryable: false,
+          event,
+        });
+        deps.logger.info("hosted_call.caller_not_allowed", { callId: call.id });
+        return;
+      }
       let transcriptRows: Array<{ party: string; text: string }> = [];
       try {
         transcriptRows = (await identity.listTranscripts(call.id))
