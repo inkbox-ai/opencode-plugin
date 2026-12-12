@@ -12,6 +12,7 @@ import { RemoteTools } from "../../src/remote-tools.js";
 const roots: string[] = [];
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 function harness(incoming = false, env: NodeJS.ProcessEnv = {}) {
@@ -187,6 +188,34 @@ describe("native remote relay", () => {
       expect((await h.execute("inkbox_remote_tools", {})).tools).toHaveLength(1);
     },
   );
+  it("lists schedule tools directly in hosted mode and keys each write to its native call", async () => {
+    const names = [
+      "inkbox_schedule_create",
+      "inkbox_schedules_list",
+      "inkbox_schedule_update",
+      "inkbox_schedule_delete",
+    ];
+    vi.stubEnv("INKBOX_HOSTED_MODE", "");
+    expect(names.filter((name) => name in harness().tools)).toEqual([]);
+    vi.stubEnv("INKBOX_HOSTED_MODE", "1");
+    const h = harness();
+    expect(names.filter((name) => name in h.tools)).toEqual(names);
+    h.descriptors.push({
+      name: "inkbox_schedule_create",
+      inputSchema: { type: "object" } as (typeof h.descriptors)[number]["inputSchema"],
+      annotations: { readOnlyHint: false },
+      description: "Create",
+    });
+    const timing = { kind: "cron", expression: "0 9 * * 1-5", timezone: "America/New_York" };
+    await h.execute("inkbox_schedule_create", { name: "Digest", prompt: "Summarize", timing });
+    await h.execute("inkbox_schedule_create", { name: "Digest", prompt: "Summarize", timing });
+    const sent = h.calls.filter((call) => call.name === "inkbox_schedule_create");
+    const first = (sent[0]?.arguments ?? {}) as Record<string, unknown>;
+    expect(first).toMatchObject({ name: "Digest", prompt: "Summarize", timing });
+    expect(typeof first.idempotency_key).toBe("string");
+    expect(new Set(sent.map((call) => JSON.stringify(call.arguments))).size).toBe(1);
+  });
+
   it("hides excluded tools and refuses calls to them", async () => {
     const h = harness(false, { INKBOX_REMOTE_TOOLS_EXCLUDE: " inkbox_synthetic , ,other " });
     h.descriptors.push({ ...h.descriptors[0]!, name: "inkbox_kept" });
