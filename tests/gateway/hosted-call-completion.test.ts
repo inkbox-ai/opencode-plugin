@@ -3,6 +3,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { CallEndedWebhookPayload } from "@inkbox/sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { defaultGatewayConfig } from "../../src/config.js";
+import { senderAllowed } from "../../src/gateway/dispatch.js";
 import {
   createHostedCallCompletion,
   hasHostedSmsCommitment,
@@ -604,4 +606,58 @@ describe("hosted call completion", () => {
       }
     },
   );
+});
+
+describe("hosted call completion inbound allowlist", () => {
+  const success: HostedSmsAttempt = {
+    phase: "initial",
+    id: "attempt-1",
+    target: "+14155550123",
+    targetMatches: true,
+    state: "success",
+  };
+
+  function withPolicy(
+    direction: string,
+    gateway: Record<string, unknown>,
+    remote = "+14155550123",
+  ) {
+    const d = deps([success]);
+    d.authoritativeCall.direction = direction;
+    d.authoritativeCall.remotePhoneNumber = remote;
+    const g = { ...defaultGatewayConfig(), ...gateway };
+    d.senderAllowed = (from: string, contactId: string | undefined) =>
+      senderAllowed(from, contactId, g);
+    return d;
+  }
+
+  it.each([
+    [
+      "a contact outside allowedInboundContactIds",
+      { allowedInboundContactIds: ["contact-2"] },
+      "+14155550123",
+    ],
+    ["a number outside allowedUsers", { allowedUsers: ["+15550001111"] }, "+14155550123"],
+    ["an unknown caller", { allowedUsers: ["+15550001111"] }, ""],
+  ])("skips the post-call turn for %s", async (_name, gateway, remote) => {
+    const d = withPolicy("inbound", gateway, remote);
+    await createHostedCallCompletion(d).ingest(event());
+    await waitForState("completed");
+    expect(getHostedCall("ident-1", "call-1")?.outcome).toBe("caller_not_allowed");
+    expect(d.runHostedCapture).not.toHaveBeenCalled();
+    expect(d.sessions.runText).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["an allowed inbound caller", "inbound", { allowedInboundContactIds: ["contact-wrong"] }],
+    ["an outbound call", "outbound", { allowedInboundContactIds: ["contact-2"] }],
+    ["no allowlist", "inbound", {}],
+    ["allow all users", "inbound", { allowAllUsers: true, allowedUsers: ["+15550001111"] }],
+  ])("runs the post-call turn for %s", async (_name, direction, gateway) => {
+    const d = withPolicy(direction, gateway);
+    await createHostedCallCompletion(d).ingest(event({ direction }));
+    await waitForState("completed");
+    expect(getHostedCall("ident-1", "call-1")?.outcome).toBe("success");
+    expect(d.runHostedCapture).toHaveBeenCalledOnce();
+  });
 });

@@ -233,3 +233,119 @@ describe("call bridge signed context", () => {
     expect(prompt.match(/\[inkbox:contact_memories\]/g)).toHaveLength(1);
   });
 });
+
+describe("call bridge inbound allowlist", () => {
+  function openRealtimeMock() {
+    return vi.fn(() => ({
+      ready: Promise.resolve(),
+      start: vi.fn(),
+      pushAudio: vi.fn(),
+      setAudioFormat: vi.fn(),
+      close: vi.fn(async () => {}),
+    }));
+  }
+
+  function allowlistDeps(
+    realtime: boolean,
+    gateway: {
+      allowedInboundContactIds?: string[];
+      allowedUsers?: string[];
+      allowAllUsers?: boolean;
+    },
+  ) {
+    const { bridgeDeps, runText } = deps(realtime);
+    Object.assign(bridgeDeps.config.gateway, gateway);
+    if (realtime) process.env.INKBOX_REALTIME_API_KEY = "test-key";
+    return { bridgeDeps, runText };
+  }
+
+  async function attempt(
+    bridge: ReturnType<typeof createCallBridge>,
+    context: Record<string, unknown>,
+  ): Promise<"open" | number> {
+    server = createServer();
+    server.on("upgrade", bridge.handleUpgrade);
+    await new Promise<void>((resolve) => server?.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    client = new WebSocket(`ws://127.0.0.1:${port}/phone/media/ws`, {
+      headers: { "x-call-context": JSON.stringify(context) },
+    });
+    return new Promise((resolve) => {
+      client?.once("open", () => resolve("open"));
+      client?.once("unexpected-response", (_req, res) => resolve(res.statusCode ?? 0));
+      client?.once("error", () => {});
+    });
+  }
+
+  const inbound = { ...CALL_CONTEXT, direction: "inbound" };
+  const { remote_phone_number: _remote, contacts: _contacts, ...unknownCaller } = inbound;
+
+  it.each([false, true])(
+    "refuses an inbound caller outside allowedInboundContactIds (realtime %s)",
+    async (realtime) => {
+      const { bridgeDeps, runText } = allowlistDeps(realtime, {
+        allowedInboundContactIds: ["contact-2"],
+      });
+      const openRealtime = openRealtimeMock();
+      const result = await attempt(createCallBridge(bridgeDeps, openRealtime as never), inbound);
+      expect(result).toBe(403);
+      expect(openRealtime).not.toHaveBeenCalled();
+      expect(runText).not.toHaveBeenCalled();
+      expect(bridgeDeps.logger.info).toHaveBeenCalledWith("call.caller_not_allowed", {
+        callId: "call-1",
+      });
+    },
+  );
+
+  it.each([false, true])(
+    "refuses an inbound caller outside allowedUsers (realtime %s)",
+    async (realtime) => {
+      const { bridgeDeps, runText } = allowlistDeps(realtime, { allowedUsers: ["+15550009999"] });
+      const openRealtime = openRealtimeMock();
+      const result = await attempt(createCallBridge(bridgeDeps, openRealtime as never), inbound);
+      expect(result).toBe(403);
+      expect(openRealtime).not.toHaveBeenCalled();
+      expect(runText).not.toHaveBeenCalled();
+    },
+  );
+
+  it("refuses an unknown caller while an allowlist is set", async () => {
+    const { bridgeDeps } = allowlistDeps(false, { allowedUsers: ["+15550009999"] });
+    expect(await attempt(createCallBridge(bridgeDeps), unknownCaller)).toBe(403);
+  });
+
+  it.each([false, true])("answers an allowed inbound caller (realtime %s)", async (realtime) => {
+    const { bridgeDeps } = allowlistDeps(realtime, {
+      allowedInboundContactIds: ["contact-1"],
+      allowedUsers: ["+15550001111"],
+    });
+    const openRealtime = openRealtimeMock();
+    expect(await attempt(createCallBridge(bridgeDeps, openRealtime as never), inbound)).toBe(
+      "open",
+    );
+    expect(openRealtime).toHaveBeenCalledTimes(realtime ? 1 : 0);
+  });
+
+  it.each([false, true])(
+    "answers an outbound call when the callee is not allowed (realtime %s)",
+    async (realtime) => {
+      const { bridgeDeps } = allowlistDeps(realtime, {
+        allowedInboundContactIds: ["contact-2"],
+        allowedUsers: ["+15550009999"],
+      });
+      const openRealtime = openRealtimeMock();
+      expect(await attempt(createCallBridge(bridgeDeps, openRealtime as never), CALL_CONTEXT)).toBe(
+        "open",
+      );
+    },
+  );
+
+  it.each([
+    ["no allowlist", {}, inbound],
+    ["no allowlist, unknown caller", {}, unknownCaller],
+    ["allow all users", { allowAllUsers: true, allowedUsers: ["+15550009999"] }, inbound],
+  ])("answers every inbound caller with %s", async (_name, gateway, context) => {
+    const { bridgeDeps } = allowlistDeps(false, gateway);
+    expect(await attempt(createCallBridge(bridgeDeps), context)).toBe("open");
+  });
+});
