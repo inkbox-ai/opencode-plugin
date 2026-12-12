@@ -4,16 +4,13 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
-overrides:
-  '@inkbox/sdk': github:inkbox-ai/inkbox#79409bb0b02970aa1fde26552122d41b618255d8&path:/sdk/typescript
-
 importers:
 
   .:
     dependencies:
       '@inkbox/sdk':
-        specifier: github:inkbox-ai/inkbox#79409bb0b02970aa1fde26552122d41b618255d8&path:/sdk/typescript
-        version: https://codeload.github.com/inkbox-ai/inkbox/tar.gz/79409bb0b02970aa1fde26552122d41b618255d8#path:/sdk/typescript
+        specifier: '>=0.7.54 <1.0.0'
+        version: 0.7.54
       '@opencode-ai/sdk':
         specifier: '>=1.17.18 <1.19.0'
         version: 1.18.35
@@ -412,9 +409,8 @@ packages:
     resolution: {integrity: sha512-GmzA9ckNokPypTg10pgpeHNQe7ph+iIKKmhKu3Ob9ANkswreCx7R3cKmY781K8QK3AqVL3xVh9A42JvIAbkkSA==}
     engines: {node: ^20.17.0 || >=22.9.0}
 
-  '@inkbox/sdk@https://codeload.github.com/inkbox-ai/inkbox/tar.gz/79409bb0b02970aa1fde26552122d41b618255d8#path:/sdk/typescript':
-    resolution: {path: /sdk/typescript, tarball: https://codeload.github.com/inkbox-ai/inkbox/tar.gz/79409bb0b02970aa1fde26552122d41b618255d8}
-    version: 0.7.54
+  '@inkbox/sdk@0.7.54':
+    resolution: {integrity: sha512-myYJtMFFy3Sr4EJt+VSK+qcN/Yet7naYKfiphBTR5/QGle1aK0zUQ8ztJf2f+7yuojA6/6gj7+wrq56Bg4gAVQ==}
     engines: {node: '>=22'}
 
   '@isaacs/cliui@8.0.2':
@@ -2305,7 +2301,7 @@ snapshots:
 
   '@gar/promise-retry@1.0.3': {}
 
-  '@inkbox/sdk@https://codeload.github.com/inkbox-ai/inkbox/tar.gz/79409bb0b02970aa1fde26552122d41b618255d8#path:/sdk/typescript':
+  '@inkbox/sdk@0.7.54':
     dependencies:
       '@peculiar/x509': 2.2.0
       ajv: 8.20.0
