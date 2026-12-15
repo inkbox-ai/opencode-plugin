@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Retry the read-only connection check once if the connection drops while loading a turn’s policy.
+- Bound the policy handshake to five seconds, retry a dropped connection once and log successful recovery.
 
 ## 0.2.33 (unreleased)
 

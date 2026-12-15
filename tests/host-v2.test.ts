@@ -9,6 +9,7 @@ import { classifyModelFailure } from "../src/gateway/model-failure.js";
 import { createStateStore } from "../src/gateway/state.js";
 import { registerGatewayOwner } from "../src/host/gateway-owner.js";
 import { bindHostState } from "../src/host/state.js";
+import * as hostModule from "../src/host/v2-client.js";
 import { createV2Host } from "../src/host/v2-client.js";
 import type { V2Client } from "../src/host/v2-connection.js";
 import * as connection from "../src/host/v2-connection.js";
@@ -514,6 +515,10 @@ describe("V2 policy handshake", () => {
     const get = vi.fn().mockResolvedValueOnce(client(first)).mockResolvedValue(client(next));
     const invalidate = vi.fn();
     vi.spyOn(connection, "createV2Connection").mockReturnValue({ get, invalidate });
+    const set = vi.fn().mockResolvedValue(undefined);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const host = vi.spyOn(hostModule, "createV2Host");
+    let before!: (event: any) => Promise<void>;
     let context!: (event: any) => Promise<void>;
     await plugin.setup({
       options: {},
@@ -521,11 +526,22 @@ describe("V2 policy handshake", () => {
       storage: {
         get: async (key: string) =>
           key === "turn/ses_1/msg_1"
-            ? { sessionID: "ses_1", messageID: "msg_1", system: "Test policy" }
+            ? {
+                sessionID: "ses_1",
+                messageID: "msg_1",
+                system: "Test policy",
+                tools: { allowed: true },
+              }
             : undefined,
-        set: async () => {},
+        set,
       },
-      tool: { transform: async () => {}, list: async () => [], hook: async () => {} },
+      tool: {
+        transform: async () => {},
+        list: async () => [],
+        hook: async (name: string, fn: typeof before) => {
+          if (name === "execute.before") before = fn;
+        },
+      },
       session: {
         get: async () => ({ metadata: { inkboxHost: 1 } }),
         hook: async (name: string, fn: typeof context) => {
@@ -537,19 +553,93 @@ describe("V2 policy handshake", () => {
           next.mockImplementation(handlers.hello),
       },
     } as any);
-    const event = { sessionID: "ses_1", system: [] };
-    return { first, next, get, invalidate, list, event, prepare: () => context(event) };
+    const checked = host.mock.calls[0]?.[0];
+    if (!checked) throw new Error("Missing host connection");
+    const event = { sessionID: "ses_1", system: [], tools: {} };
+    return {
+      first,
+      next,
+      get,
+      invalidate,
+      list,
+      event,
+      set,
+      warn,
+      before,
+      checked,
+      prepare: () => context(event),
+    };
   }
 
   it("reconnects once and applies the saved policy once", async () => {
     const f = await fixture();
-    f.first.mockRejectedValue(new ClientError("Transport"));
+    f.first.mockRejectedValue(
+      new ClientError("Transport", { cause: new Error("private details") }),
+    );
     await f.prepare();
+    expect(f.set).toHaveBeenLastCalledWith(
+      "diagnostics/lastPolicyHandshakeRecoveryMs",
+      expect.any(Number),
+    );
+    expect(f.warn.mock.calls).toEqual([
+      ["[inkbox] OpenCode policy handshake recovered after one retry."],
+    ]);
     expect(f.get).toHaveBeenCalledTimes(2);
     expect(f.invalidate).toHaveBeenCalledTimes(1);
-    expect(f.next).toHaveBeenCalledWith({}, { location: { directory: "/fixture" } });
+    expect(f.next).toHaveBeenCalledWith(
+      {},
+      { signal: f.first.mock.calls[0]?.[1].signal, location: { directory: "/fixture" } },
+    );
     expect(f.list).toHaveBeenCalledTimes(1);
     expect(f.event.system).toEqual([{ type: "text", text: "Test policy" }]);
+  });
+
+  it("enforces tool policy after reconnecting in execute.before", async () => {
+    const f = await fixture();
+    f.set.mockRejectedValueOnce(new Error("Diagnostic storage unavailable"));
+    f.list.mockResolvedValue({
+      data: [
+        { type: "user", id: "msg_1" },
+        { type: "assistant", id: "msg_2", content: [] },
+      ],
+      cursor: {},
+    });
+    f.first.mockRejectedValue(new ClientError("Transport"));
+    await expect(
+      f.before({ sessionID: "ses_1", messageID: "msg_2", tool: "blocked" }),
+    ).rejects.toThrow("This tool is unavailable");
+    expect(f.get).toHaveBeenCalledTimes(2);
+    expect(f.list).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not add a retry for gateway or approval callers", async () => {
+    const f = await fixture();
+    const error = new ClientError("Transport");
+    f.first.mockRejectedValue(error);
+    await expect(f.checked.get()).rejects.toBe(error);
+    expect(f.get).toHaveBeenCalledTimes(1);
+    expect(f.set).toHaveBeenCalledTimes(1); // installation only
+    expect(f.warn).not.toHaveBeenCalled();
+  });
+
+  it("aborts a stalled handshake at the deadline without retrying", async () => {
+    const f = await fixture();
+    const deadline = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+    const error = new ClientError("Transport");
+    f.first.mockImplementation(
+      (_input, { signal }) =>
+        new Promise((_, reject) => {
+          signal.addEventListener("abort", () => reject(error), { once: true });
+          deadline.abort();
+        }),
+    );
+    await expect(f.prepare()).rejects.toBe(error);
+    expect(timeout).toHaveBeenCalledWith(5000);
+    expect(f.get).toHaveBeenCalledTimes(1);
+    expect(f.set).toHaveBeenCalledTimes(1); // installation only
+    expect(f.warn).not.toHaveBeenCalled();
+    expect(f.list).not.toHaveBeenCalled();
   });
 
   it("stops after a second transport failure", async () => {
@@ -559,6 +649,8 @@ describe("V2 policy handshake", () => {
     f.next.mockRejectedValue(last);
     await expect(f.prepare()).rejects.toBe(last);
     expect(f.get).toHaveBeenCalledTimes(2);
+    expect(f.set).toHaveBeenCalledTimes(1); // installation only
+    expect(f.warn).not.toHaveBeenCalled();
     expect(f.invalidate).toHaveBeenCalledTimes(2);
     expect(f.list).not.toHaveBeenCalled();
   });
@@ -568,6 +660,8 @@ describe("V2 policy handshake", () => {
     f.first.mockRejectedValue(new ClientError("Transport"));
     f.next.mockResolvedValue({ instance: "different" });
     await expect(f.prepare()).rejects.toThrow("does not match this plugin instance");
+    expect(f.set).toHaveBeenCalledTimes(1); // installation only
+    expect(f.warn).not.toHaveBeenCalled();
     expect(f.list).not.toHaveBeenCalled();
   });
 

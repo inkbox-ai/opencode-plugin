@@ -34,12 +34,19 @@ export default Plugin.define({
     const connection = createV2Connection(config.gateway.serverUrl);
     const checked = {
       invalidate: () => connection.invalidate(),
-      async get({ retryHello = false } = {}): Promise<V2Client> {
+      async get({
+        retryHello = false,
+        signal = retryHello ? AbortSignal.timeout(5000) : undefined,
+      }: {
+        retryHello?: boolean;
+        signal?: AbortSignal;
+      } = {}): Promise<V2Client> {
         const client = await connection.get();
+        signal?.throwIfAborted();
         try {
           const result = await client
             .rpc(InkboxHost)
-            .hello({}, { location: { directory: ctx.location.directory } });
+            .hello({}, { signal, location: { directory: ctx.location.directory } });
           if (result.instance !== instance)
             throw new Error(
               "OpenCode connection does not match this plugin instance. Configure the gateway server URL and authentication for this host.",
@@ -47,9 +54,22 @@ export default Plugin.define({
           return client;
         } catch (error) {
           connection.invalidate();
-          if (retryHello && error instanceof ClientError && error.reason === "Transport") {
+          if (
+            retryHello &&
+            !signal?.aborted &&
+            error instanceof ClientError &&
+            error.reason === "Transport"
+          ) {
             const cause = (error.cause as { name?: string } | undefined)?.name;
-            if (cause !== "AbortError" && cause !== "TimeoutError") return checked.get();
+            if (cause !== "AbortError" && cause !== "TimeoutError") {
+              const recovered = await checked.get({ signal });
+              // Some hosts discard stderr. Retain only the latest recovery time.
+              void ctx.storage
+                .set("diagnostics/lastPolicyHandshakeRecoveryMs", Date.now())
+                .catch(() => {});
+              console.warn("[inkbox] OpenCode policy handshake recovered after one retry.");
+              return recovered;
+            }
           }
           throw error;
         }
@@ -154,8 +174,8 @@ export default Plugin.define({
     });
     const policyFor = async (sessionID: string, messageID?: string) => {
       if ((await ctx.session.get({ sessionID })).metadata?.inkboxHost !== 1) return undefined;
-      // A dropped connection can interrupt this read-only handshake before the turn starts.
-      // Retry it here only, so gateway retries never stack and no tool or prompt is replayed.
+      // Policy checks run before model requests and tool calls. Only the handshake is retried.
+      // Keep gateway retries separate so no tool or prompt is replayed.
       const client = await checked.get({ retryHello: true });
       const history = await readHistory(client, sessionID);
       const projection = projectHistory(history, sessionID);
