@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.34 (unreleased)
+
+### Fixed
+
+- Retry the read-only connection check once if the connection drops while loading a turn’s policy.
+
 ## 0.2.33 (unreleased)
 
 ### Added

@@ -1,6 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ClientError } from "@opencode/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { configuredPackages, installWrapper, wrapperSource } from "../src/cli/wrappers.js";
 import { resolveConfig } from "../src/config.js";
@@ -10,6 +11,7 @@ import { registerGatewayOwner } from "../src/host/gateway-owner.js";
 import { bindHostState } from "../src/host/state.js";
 import { createV2Host } from "../src/host/v2-client.js";
 import type { V2Client } from "../src/host/v2-connection.js";
+import * as connection from "../src/host/v2-connection.js";
 import { normalizeHistory, projectHistory, readHistory } from "../src/host/v2-history.js";
 import { configurationKey } from "../src/host/v2-rpc.js";
 import { RemoteTools } from "../src/remote-tools.js";
@@ -493,5 +495,93 @@ describe("V2 reconnection", () => {
       }),
     ).rejects.toMatchObject({ code: "ECONNRESET" });
     expect(prompt).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("V2 policy handshake", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  async function fixture() {
+    vi.stubEnv("INKBOX_OPENCODE_HOME", temporary());
+    const list = vi.fn().mockResolvedValue({ data: [{ type: "user", id: "msg_1" }], cursor: {} });
+    const first = vi.fn();
+    const next = vi.fn();
+    const client = (hello: typeof first) =>
+      ({ rpc: () => ({ hello }), message: { list } }) as unknown as V2Client;
+    const get = vi.fn().mockResolvedValueOnce(client(first)).mockResolvedValue(client(next));
+    const invalidate = vi.fn();
+    vi.spyOn(connection, "createV2Connection").mockReturnValue({ get, invalidate });
+    let context!: (event: any) => Promise<void>;
+    await plugin.setup({
+      options: {},
+      location: { directory: "/fixture" },
+      storage: {
+        get: async (key: string) =>
+          key === "turn/ses_1/msg_1"
+            ? { sessionID: "ses_1", messageID: "msg_1", system: "Test policy" }
+            : undefined,
+        set: async () => {},
+      },
+      tool: { transform: async () => {}, list: async () => [], hook: async () => {} },
+      session: {
+        get: async () => ({ metadata: { inkboxHost: 1 } }),
+        hook: async (name: string, fn: typeof context) => {
+          if (name === "context") context = fn;
+        },
+      },
+      rpc: {
+        register: async (_contract: unknown, handlers: any) =>
+          next.mockImplementation(handlers.hello),
+      },
+    } as any);
+    const event = { sessionID: "ses_1", system: [] };
+    return { first, next, get, invalidate, list, event, prepare: () => context(event) };
+  }
+
+  it("reconnects once and applies the saved policy once", async () => {
+    const f = await fixture();
+    f.first.mockRejectedValue(new ClientError("Transport"));
+    await f.prepare();
+    expect(f.get).toHaveBeenCalledTimes(2);
+    expect(f.invalidate).toHaveBeenCalledTimes(1);
+    expect(f.next).toHaveBeenCalledWith({}, { location: { directory: "/fixture" } });
+    expect(f.list).toHaveBeenCalledTimes(1);
+    expect(f.event.system).toEqual([{ type: "text", text: "Test policy" }]);
+  });
+
+  it("stops after a second transport failure", async () => {
+    const f = await fixture();
+    const last = new ClientError("Transport");
+    f.first.mockRejectedValue(new ClientError("Transport"));
+    f.next.mockRejectedValue(last);
+    await expect(f.prepare()).rejects.toBe(last);
+    expect(f.get).toHaveBeenCalledTimes(2);
+    expect(f.invalidate).toHaveBeenCalledTimes(2);
+    expect(f.list).not.toHaveBeenCalled();
+  });
+
+  it("still rejects a different instance after reconnecting", async () => {
+    const f = await fixture();
+    f.first.mockRejectedValue(new ClientError("Transport"));
+    f.next.mockResolvedValue({ instance: "different" });
+    await expect(f.prepare()).rejects.toThrow("does not match this plugin instance");
+    expect(f.list).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    new ClientError("UnexpectedStatus"),
+    new ClientError("MalformedResponse"),
+    new ClientError("Transport", { cause: new DOMException("Cancelled", "AbortError") }),
+    new ClientError("Transport", { cause: new DOMException("Expired", "TimeoutError") }),
+    new Error("Transport"),
+  ])("propagates %s without retrying", async (error) => {
+    const f = await fixture();
+    f.first.mockRejectedValue(error);
+    await expect(f.prepare()).rejects.toBe(error);
+    expect(f.get).toHaveBeenCalledTimes(1);
+    expect(f.list).not.toHaveBeenCalled();
   });
 });
