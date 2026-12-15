@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.34 (unreleased)
+
+### Fixed
+
+- Bound the policy handshake to five seconds, retry a dropped connection once and log successful recovery.
+
 ## 0.2.33 (unreleased)
 
 ### Added

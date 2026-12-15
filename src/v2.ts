@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
+import { ClientError } from "@opencode/client";
 import { Plugin } from "@opencode/plugin";
 import { z } from "zod";
 import { createInkboxRuntime } from "./client.js";
@@ -8,7 +9,7 @@ import { createStateStore, gatewayHome } from "./gateway/state.js";
 import { registerGatewayOwner } from "./host/gateway-owner.js";
 import { requestApproval } from "./host/v2-approval.js";
 import { createV2Host } from "./host/v2-client.js";
-import { createV2Connection, type V2Connection } from "./host/v2-connection.js";
+import { createV2Connection, type V2Client, type V2Connection } from "./host/v2-connection.js";
 import { projectHistory, readHistory } from "./host/v2-history.js";
 import { configurationKey, InkboxHost, TurnPolicy } from "./host/v2-rpc.js";
 import { RemoteTools } from "./remote-tools.js";
@@ -31,14 +32,21 @@ export default Plugin.define({
     }));
     const vault = createVaultRuntime(runtime, { keyEnvVar: config.vaultKeyEnvVar });
     const connection = createV2Connection(config.gateway.serverUrl);
-    const checked: V2Connection = {
+    const checked = {
       invalidate: () => connection.invalidate(),
-      async get() {
+      async get({
+        retryHello = false,
+        signal = retryHello ? AbortSignal.timeout(5000) : undefined,
+      }: {
+        retryHello?: boolean;
+        signal?: AbortSignal;
+      } = {}): Promise<V2Client> {
+        const client = await connection.get();
+        signal?.throwIfAborted();
         try {
-          const client = await connection.get();
           const result = await client
             .rpc(InkboxHost)
-            .hello({}, { location: { directory: ctx.location.directory } });
+            .hello({}, { signal, location: { directory: ctx.location.directory } });
           if (result.instance !== instance)
             throw new Error(
               "OpenCode connection does not match this plugin instance. Configure the gateway server URL and authentication for this host.",
@@ -46,10 +54,27 @@ export default Plugin.define({
           return client;
         } catch (error) {
           connection.invalidate();
+          if (
+            retryHello &&
+            !signal?.aborted &&
+            error instanceof ClientError &&
+            error.reason === "Transport"
+          ) {
+            const cause = (error.cause as { name?: string } | undefined)?.name;
+            if (cause !== "AbortError" && cause !== "TimeoutError") {
+              const recovered = await checked.get({ signal });
+              // Some hosts discard stderr. Retain only the latest recovery time.
+              void ctx.storage
+                .set("diagnostics/lastPolicyHandshakeRecoveryMs", Date.now())
+                .catch(() => {});
+              console.warn("[inkbox] OpenCode policy handshake recovered after one retry.");
+              return recovered;
+            }
+          }
           throw error;
         }
       },
-    };
+    } satisfies V2Connection;
     const host = createV2Host(checked, config);
     const remote = new RemoteTools(runtime, config, host, ctx.location.directory);
     const { tools: local } = registerTools({ runtime, config, vault, opencode: host });
@@ -149,7 +174,9 @@ export default Plugin.define({
     });
     const policyFor = async (sessionID: string, messageID?: string) => {
       if ((await ctx.session.get({ sessionID })).metadata?.inkboxHost !== 1) return undefined;
-      const client = await checked.get();
+      // Policy checks run before model requests and tool calls. Only the handshake is retried.
+      // Keep gateway retries separate so no tool or prompt is replayed.
+      const client = await checked.get({ retryHello: true });
       const history = await readHistory(client, sessionID);
       const projection = projectHistory(history, sessionID);
       const source = messageID
