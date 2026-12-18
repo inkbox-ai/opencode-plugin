@@ -6,7 +6,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ResolvedConfig } from "../../src/config.js";
 import { defaultGatewayConfig } from "../../src/config.js";
 import { createA2AHandler } from "../../src/gateway/a2a.js";
-import { rememberBackground } from "../../src/gateway/background.js";
 import {
   COMPANION_MAX_BYTES,
   type CompanionTurn,
@@ -52,6 +51,7 @@ const tmpDirs: string[] = [];
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   delete process.env.INKBOX_OPENCODE_HOME;
   for (const dir of tmpDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -602,12 +602,11 @@ describe("durable async turns", () => {
     expect(d.identity.sendText).toHaveBeenCalledOnce();
   });
 
-  it.each([undefined, "expired"])("submits a durable queued turn after restart (snapshot %s)", async (backgroundRef) => {
+  it("submits a plain durable queued turn after restart", async () => {
     const d = makeManager();
     const now = Date.now();
     d.state.saveTurn({
       id: "msg_queued",
-      backgroundRef,
       messageID: "msg_queued",
       chatKey: "ck",
       state: "queued",
@@ -782,20 +781,64 @@ function snapshot() {
 }
 
 describe("Companion durable host boundary", () => {
-  it("checks the Companion snapshot without saving a second copy of the trigger or history", async () => {
+  it("checks the Companion snapshot without saving a second copy of the trigger or history", async (t) => {
+    const sdk = "@inkbox/sdk/conversation";
+    const { conversationReference } = await import(sdk).catch((error) => {
+      if (
+        error.code === "ERR_PACKAGE_PATH_NOT_EXPORTED" ||
+        /Missing ".\/conversation" specifier/.test(error.message)
+      )
+        return t.skip();
+      throw error;
+    });
     const d = makeManager();
+    vi.stubEnv("INKBOX_HOSTED_ACTIVATION_ID", "active");
+    d.config.gateway.localDelivery = true;
+    Object.assign(d.opencode, { protocol: 2 });
+    const event = {
+      id: "event",
+      event_type: "message.received",
+      data: { message: { id: "live", direction: "inbound", thread_id: "conversation-1" } },
+      hosted_delivery: {
+        version: 1,
+        starts_agent: true,
+        activation_id: "active",
+        event_id: "event",
+        conversation: {
+          version: 1,
+          mode: "persistent",
+          activation_id: "active",
+          trigger_id: "event",
+          identity_id: d.identity.id,
+          organization_id: "org",
+          execution_id: "run",
+          scope_revision: "revision",
+          channel: "email",
+          conversation_id: "conversation-1",
+          live_ids: ["live"],
+          history: [],
+          facts: ["previous"],
+          memories: [],
+          recent: [],
+          truncated: false,
+        },
+      },
+    };
+    const reference = conversationReference(event);
+    event.hosted_delivery.conversation.facts = ["temporary history"];
+    const refreshHostedConversation = vi.fn(async () => event);
+    Object.assign(d.identity, { refreshHostedConversation });
     const loadInitialization = vi.fn(async () => snapshot());
     d.inkbox.getClient.mockResolvedValue({ companion: { loadInitialization } });
-    await d.mgr.acceptCompanion(
-      companion(),
-      "fresh request",
-      undefined,
-      rememberBackground("temporary history"),
-    );
+    await d.mgr.acceptCompanion(companion(), "fresh request", undefined, reference);
     await vi.waitFor(() => expect(d.opencode.session.promptAsync).toHaveBeenCalledOnce());
     expect(loadInitialization).toHaveBeenCalledOnce();
     const { body } = d.opencode.session.promptAsync.mock.calls[0][0];
-    expect(body.background).toBe("temporary history");
+    expect(refreshHostedConversation).toHaveBeenCalledWith({
+      activationId: "active",
+      eventId: "event",
+    });
+    expect(body.background).toContain("temporary history");
     expect(body.parts[0].text).toContain("fresh request");
     expect(JSON.stringify(d.state.listTurns())).not.toMatch(/temporary history|Historical Fred/);
     await d.mgr.close();

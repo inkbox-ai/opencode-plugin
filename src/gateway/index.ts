@@ -15,7 +15,6 @@ import {
 } from "../whatsapp-groups.js";
 import { reserveWhatsAppIngress, type WhatsAppIngressDisposition } from "../whatsapp-native.js";
 import { createA2AHandler } from "./a2a.js";
-import { rememberBackground } from "./background.js";
 import { createBurstBuffer } from "./burst.js";
 import { handleCommand } from "./commands.js";
 import { createContactResolver } from "./contacts.js";
@@ -891,13 +890,13 @@ export async function startGateway(opts: StartGatewayOptions): Promise<GatewayHa
         )
           throw new Error("Expected a compatible hosted conversation.");
         const body = structuredClone(event.body);
-        const { context } = await persistentConversation(
+        const { reference } = await persistentConversation(
           body,
           (await opts.inkbox.getIdentity()).id,
           g.contactMemories,
         );
         delete (body.hosted_delivery as Record<string, unknown>).conversation;
-        event = { ...event, body, backgroundRef: rememberBackground(context) };
+        event = { ...event, body, backgroundRef: reference };
       }
       const data = event.body.data as { call?: { id?: string; mode?: string } } | undefined;
       const call =

@@ -938,7 +938,8 @@ export function createA2AHandler(deps: {
         const task = await id.a2aTask(data.task_id);
         const normalized = authoritativeA2AData(task, { ...data, message_id: messageId });
         if (!normalized) return;
-        normalized.backgroundRef = event.backgroundRef;
+        normalized.backgroundRef =
+          registry(deps.state)[key]?.data.backgroundRef ?? event.backgroundRef;
         const canceled = canceledTasks.get(data.task_id);
         if (canceled) {
           if (

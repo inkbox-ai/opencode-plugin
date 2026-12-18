@@ -279,9 +279,7 @@ export function createHostedCallCompletion(deps: HostedCallCompletionDeps) {
             phase,
             expectedTarget: remote,
           },
-          ...(phase === "initial" &&
-          "backgroundRef" in event &&
-          typeof event.backgroundRef === "string"
+          ...("backgroundRef" in event && typeof event.backgroundRef === "string"
             ? [event.backgroundRef]
             : []),
         );

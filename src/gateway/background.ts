@@ -1,21 +1,22 @@
-import { randomUUID } from "node:crypto";
+import { persistentConversation } from "../conversation.js";
+import type { SessionManagerDeps } from "./sessions.js";
+import type { DurableTurn } from "./state.js";
 
-// Queues can keep a reference but never the temporary model input.
-const inputs = new Map<string, string>();
-
-export function rememberBackground(text: string) {
-  const reference = randomUUID();
-  inputs.set(reference, text);
-  setTimeout(() => inputs.delete(reference), 30 * 60_000).unref();
-  return reference;
-}
-
-export function hasBackground(reference: string) {
-  return inputs.has(reference);
-}
-
-export function takeBackground(reference: string) {
-  const input = inputs.get(reference);
-  inputs.delete(reference);
-  return input;
+// A catch-up scan can rediscover a task before its delivery reaches the queue.
+export async function refreshBackground(
+  deps: Pick<SessionManagerDeps, "config" | "inkbox">,
+  turn: Pick<DurableTurn, "backgroundRef" | "a2aContext">,
+): Promise<string | undefined> {
+  const { backgroundRef: reference, a2aContext: task } = turn;
+  const { localDelivery, contactMemories } = deps.config.gateway;
+  if (!reference && !(localDelivery && task && process.env.INKBOX_HOSTED_ACTIVATION_ID)) return;
+  if (!localDelivery) throw new Error("Expected a hosted delivery.");
+  const identity = await deps.inkbox.getIdentity();
+  const sdk = "@inkbox/sdk/conversation";
+  const { refreshConversation } = await import(sdk);
+  const event = await refreshConversation(identity, process.env.INKBOX_HOSTED_ACTIVATION_ID, {
+    reference,
+    task,
+  });
+  if (event) return (await persistentConversation(event, identity.id, contactMemories)).context;
 }

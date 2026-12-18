@@ -29,7 +29,7 @@ import {
   whatsappDestination,
 } from "../whatsapp-groups.js";
 import { explicitWhatsAppReplyState, hasExplicitWhatsAppReply } from "../whatsapp-native.js";
-import { hasBackground, takeBackground } from "./background.js";
+import { refreshBackground } from "./background.js";
 import {
   assertCompanionSize,
   COMPANION_MAX_BYTES,
@@ -530,12 +530,6 @@ export function createSessionManager(
   }
 
   async function submit(turn: DurableTurn): Promise<DurableTurn> {
-    // Let normal initialization reload the authorized snapshot if a queued
-    // delivery outlives its optional background. Keep an already hydrated
-    // message intact, including its live content and verified reply target.
-    if (turn.backgroundRef && !hasBackground(turn.backgroundRef) && !turn.companion?.hydrated)
-      turn = deps.state.transitionTurn(turn.id, ["queued"], { backgroundRef: undefined },
-        turn.companion ? ownerId : undefined) ?? turn;
     if (turn.companion) turn = await hydrateCompanion(turn);
     if (TERMINAL.has(turn.state)) return turn;
     if (closing) throw new HostedCaptureDeferredError();
@@ -562,11 +556,12 @@ export function createSessionManager(
     if (closing) throw new HostedCaptureDeferredError();
     assertCompanionLocallyAllowed(turn);
     await authorizeRoute(turn);
+    const background = await refreshBackground(deps, turn);
+    if (background !== undefined && deps.opencode.protocol !== 2)
+      throw new Error("Expected a compatible hosted conversation.");
+    if (closing) throw new HostedCaptureDeferredError();
     if (!deps.state.claimTurn(turn.id, ownerId, LEASE_MS))
       throw new Error("Durable turn lease was lost.");
-    // Reuse only the current authorized snapshot. An expired reference
-    // cannot veto an otherwise valid turn or bypass the route checks above.
-    const background = turn.backgroundRef ? takeBackground(turn.backgroundRef) : undefined;
     const next = deps.state.transitionTurn(
       turn.id,
       ["queued"],

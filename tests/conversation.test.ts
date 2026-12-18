@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { test } from "vitest";
+import { test, vi } from "vitest";
 import { runIsolated } from "../src/conversation.js";
+import { refreshBackground } from "../src/gateway/background.js";
 
 // Conversation delivery requires the optional SDK entry point.
 const sdk = "@inkbox/sdk/conversation";
@@ -412,3 +413,56 @@ conversationTest("calls require the matching reply tool to offer the channel", a
     assert.deepEqual(seen, offered === "none" ? [] : [offered]);
   }
 });
+
+conversationTest(
+  "a discovered task must recover the current caller's message before dispatch",
+  async () => {
+    vi.stubEnv("INKBOX_DELIVERY_MODE", "local");
+    vi.stubEnv("INKBOX_HOSTED_ACTIVATION_ID", "active");
+    try {
+      const event = fixture();
+      const task = {
+        taskId: "task",
+        messageId: "external",
+        contextId: "context",
+        replyIntentCommitted: false,
+      };
+      const caller = { identity_id: "peer", organization_id: "other" };
+      event.event_type = "a2a.task.message";
+      Object.assign(event.data, {
+        caller,
+        sender: caller,
+        task_id: task.taskId,
+        context_id: task.contextId,
+        message_id: task.messageId,
+        state: "working",
+      });
+      Object.assign(event.hosted_delivery.conversation, {
+        mode: "persistent",
+        channel: "a2a",
+        conversation_id: task.taskId,
+        live_ids: ["source"],
+      });
+      const identity = { id: "agent", refreshHostedConversation: vi.fn(async () => event) };
+      const deps = {
+        config: { gateway: { localDelivery: true } },
+        inkbox: { getIdentity: async () => identity },
+      };
+      const refresh = () => refreshBackground(deps as any, { a2aContext: task });
+      assert.match((await refresh())!, /temporary/);
+      assert.deepEqual(identity.refreshHostedConversation.mock.calls[0], [
+        {
+          activationId: "active",
+          taskId: "task",
+          messageId: "external",
+        },
+      ]);
+      identity.refreshHostedConversation.mockRejectedValueOnce(new Error("unavailable"));
+      await assert.rejects(refresh(), /source unavailable/);
+      Object.assign(event.data, { message_id: "other" });
+      await assert.rejects(refresh(), /source unavailable/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  },
+);
