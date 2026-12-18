@@ -1721,6 +1721,10 @@ it("binds verified conversation context to one native submission and keeps it ou
       },
     },
   };
+  const refreshed = structuredClone(body);
+  refreshed.hosted_delivery.conversation.facts = ["fresh-turn-fact"];
+  const refreshHostedConversation = vi.fn(async () => refreshed);
+  Object.assign(identity, { refreshHostedConversation });
   const event = {
     provider: "inkbox",
     verified: true,
@@ -1736,7 +1740,9 @@ it("binds verified conversation context to one native submission and keeps it ou
   await vi.waitFor(() => expect(opencode.session.promptAsync).toHaveBeenCalledTimes(1));
   const prompt = opencode.session.promptAsync.mock.calls[0]?.[0].body;
   if (!prompt) throw new Error("Missing prompt.");
-  expect(prompt.background).toContain("one-turn-fact");
-  expect(JSON.stringify(prompt.parts)).not.toContain("one-turn-fact");
-  expect(JSON.stringify(createStateStore(dir).read())).not.toContain("one-turn-fact");
+  expect(refreshHostedConversation).toHaveBeenCalledWith({ activationId: "active", eventId: id });
+  expect(prompt.background).toContain("fresh-turn-fact");
+  expect(prompt.background).not.toContain("one-turn-fact");
+  expect(JSON.stringify(prompt.parts)).not.toContain("-turn-fact");
+  expect(JSON.stringify(createStateStore(dir).read())).not.toContain("-turn-fact");
 });
