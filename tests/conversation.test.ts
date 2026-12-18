@@ -105,7 +105,7 @@ test("only matching hosted scope may start a turn", async () => {
 });
 
 conversationTest(
-  "one live input, read-only history, selected tools and bounded schedules",
+  "one live input, read-only history, selected tools",
   async () => {
     const ids = new Set();
     let turns = 0;
@@ -132,7 +132,6 @@ conversationTest(
         assert.deepEqual(request.tools, [
           "reply",
           "private_reply",
-          "schedule",
           "history",
           externalTool,
         ]);
@@ -145,26 +144,14 @@ conversationTest(
             channel: "sms",
           }),
         );
-        const job = {
-          action: "create",
-          expected_revision: 0,
-          fields: {
-            name: "Reminder",
-            task: { kind: "prompt", prompt: "Check" },
-            timing: { kind: "interval", seconds: 3600 },
-          },
-        };
-        await assert.rejects(
-          invoke("bad", "schedule", { ...job, fields: { ...job.fields, execution_grant: {} } }),
-        );
-        assert.equal(await invoke("job", "schedule", job), "schedule");
-        await assert.rejects(invoke("job", "schedule", job));
+        await assert.rejects(invoke("bad", "schedule", {}));
         assert.equal(await invoke("other", externalTool, {}), "mcp");
-        after = () => invoke("late", "schedule", job);
+        await assert.rejects(invoke("other", externalTool, {}));
+        after = () => invoke("late", externalTool, {});
       },
     });
     assert.equal(turns, 1);
-    assert.equal(ids.size, 3);
+    assert.equal(ids.size, 2);
     await assert.rejects(after());
   },
 );
@@ -203,7 +190,7 @@ conversationTest("incoming tasks allow only triggering task reads and worker rep
 });
 
 conversationTest(
-  "scheduled prompts bind the job, occurrence and trigger and never grant task access",
+  "scheduled prompts stay with the owner",
   async () => {
     const event = fixture();
     const data = {
@@ -222,20 +209,6 @@ conversationTest(
       facts: [],
     });
     let calls = 0;
-    await runIsolated(event, {
-      ...binding,
-      async broker() {
-        return { tools: catalog.map((name) => ({ name })) };
-      },
-      async run_turn(request) {
-        calls++;
-        assert.deepEqual(request.live.data, data);
-        assert.equal(request.context, "");
-        assert(!request.tools.includes("task_reply"));
-      },
-    });
-    assert.equal(calls, 1);
-    data.occurrence_id = "swapped";
     await assert.rejects(
       runIsolated(event, {
         ...binding,
@@ -247,7 +220,7 @@ conversationTest(
         },
       }),
     );
-    assert.equal(calls, 1);
+    assert.equal(calls, 0);
   },
 );
 
@@ -277,7 +250,7 @@ conversationTest(
 );
 
 conversationTest(
-  "webhook deliveries require the designated agent handler, source and delivery",
+  "Inbound webhooks stay with the owner",
   async () => {
     const event = fixture();
     const data = {
@@ -305,15 +278,8 @@ conversationTest(
         count++;
       },
     };
-    await runIsolated(event, host);
-    assert.equal(count, 2);
-    for (const patch of [
-      { source: { id: "other" } },
-      { handler: { type: "script" } },
-      { delivery_id: "other" },
-    ])
-      await assert.rejects(runIsolated({ ...event, data: { ...data, ...patch } }, host));
-    assert.equal(count, 2);
+    await assert.rejects(runIsolated(event, host));
+    assert.equal(count, 0);
   },
 );
 

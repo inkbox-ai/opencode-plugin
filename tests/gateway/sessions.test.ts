@@ -602,11 +602,12 @@ describe("durable async turns", () => {
     expect(d.identity.sendText).toHaveBeenCalledOnce();
   });
 
-  it("submits a durable queued turn after restart", async () => {
+  it.each([undefined, "expired"])("submits a durable queued turn after restart (snapshot %s)", async (backgroundRef) => {
     const d = makeManager();
     const now = Date.now();
     d.state.saveTurn({
       id: "msg_queued",
+      backgroundRef,
       messageID: "msg_queued",
       chatKey: "ck",
       state: "queued",
@@ -619,6 +620,7 @@ describe("durable async turns", () => {
 
     await d.mgr.catchUp();
     await vi.waitFor(() => expect(d.state.getTurn("msg_queued")?.state).toBe("completed"));
+    expect(d.state.getTurn("msg_queued")?.backgroundRef).toBeUndefined();
     expect(d.opencode.session.promptAsync).toHaveBeenCalledOnce();
   });
 

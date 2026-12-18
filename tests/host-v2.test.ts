@@ -577,7 +577,7 @@ describe("V2 policy handshake", () => {
     };
   }
 
-  it("passes temporary context once without recording it in the message policy", async () => {
+  it("passes temporary context once per request without recording it in the message policy", async () => {
     const f = await fixture(true);
     f.first.mockImplementation(f.methods.hello);
     const policy = { sessionID: "ses_1", messageID: "msg_1", requiresBackground: true };
@@ -586,6 +586,9 @@ describe("V2 policy handshake", () => {
       backgroundReady: true,
     });
     await f.prepare();
+    await f.prepare();
+    expect(f.event.system).toEqual([{ type: "text", text: "one-turn fact" }]);
+    f.event.system.length = 0;
     await f.prepare();
     expect(f.event.system).toEqual([{ type: "text", text: "one-turn fact" }]);
     expect(JSON.stringify(f.set.mock.calls)).not.toContain("one-turn fact");

@@ -137,7 +137,7 @@ export default Plugin.define({
         });
     });
     const key = (sessionID: string, messageID: string) => `turn/${sessionID}/${messageID}`;
-    const backgrounds = new Map<string, string | null>();
+    const backgrounds = new Map<string, { messageID: string; text: string }>();
     await ctx.rpc.register(InkboxHost, {
       hello: async () => {
         const stateProbe = createStateStore().read().hostProbe;
@@ -165,10 +165,12 @@ export default Plugin.define({
             sessionID: policy.sessionID,
             metadata: { ...session.metadata, inkboxHost: 1 },
           });
+        // One active message per session. A tool loop can make several
+        // model requests, each with a freshly assembled system prompt.
+        backgrounds.delete(policy.sessionID);
         if (background) {
-          const id = key(policy.sessionID, policy.messageID);
-          backgrounds.set(id, background);
-          setTimeout(() => backgrounds.delete(id), 30 * 60_000).unref();
+          backgrounds.set(policy.sessionID, { messageID: policy.messageID, text: background });
+          if (backgrounds.size > 256) backgrounds.delete(backgrounds.keys().next().value!);
         }
         return { ready: true as const, backgroundReady: Boolean(background) };
       },
@@ -213,13 +215,11 @@ export default Plugin.define({
       const policy = await policyFor(event.sessionID);
       if (!policy) return;
       if (policy.requiresBackground) {
-        const id = key(policy.sessionID, policy.messageID);
-        const background = backgrounds.get(id);
-        if (background === undefined) throw new Error("Conversation context expired.");
-        if (background !== null) {
-          event.system.push({ type: "text", text: background });
-          backgrounds.set(id, null);
-        }
+        const background = backgrounds.get(policy.sessionID);
+        if (background?.messageID !== policy.messageID)
+          throw new Error("Conversation context unavailable.");
+        if (!event.system.some((part) => part.type === "text" && part.text === background.text))
+          event.system.push({ type: "text", text: background.text });
       }
       if (policy.system) event.system.push({ type: "text", text: policy.system });
       if (policy.tools)

@@ -10,9 +10,12 @@ export function rememberBackground(text: string) {
   return reference;
 }
 
+export function hasBackground(reference: string) {
+  return inputs.has(reference);
+}
+
 export function takeBackground(reference: string) {
   const input = inputs.get(reference);
   inputs.delete(reference);
-  if (input === undefined) throw new Error("Conversation context unavailable.");
   return input;
 }

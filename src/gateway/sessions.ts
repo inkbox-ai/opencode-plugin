@@ -29,7 +29,7 @@ import {
   whatsappDestination,
 } from "../whatsapp-groups.js";
 import { explicitWhatsAppReplyState, hasExplicitWhatsAppReply } from "../whatsapp-native.js";
-import { takeBackground } from "./background.js";
+import { hasBackground, takeBackground } from "./background.js";
 import {
   assertCompanionSize,
   COMPANION_MAX_BYTES,
@@ -530,6 +530,12 @@ export function createSessionManager(
   }
 
   async function submit(turn: DurableTurn): Promise<DurableTurn> {
+    // Let normal initialization reload the authorized snapshot if a queued
+    // delivery outlives its optional background. Keep an already hydrated
+    // message intact, including its live content and verified reply target.
+    if (turn.backgroundRef && !hasBackground(turn.backgroundRef) && !turn.companion?.hydrated)
+      turn = deps.state.transitionTurn(turn.id, ["queued"], { backgroundRef: undefined },
+        turn.companion ? ownerId : undefined) ?? turn;
     if (turn.companion) turn = await hydrateCompanion(turn);
     if (TERMINAL.has(turn.state)) return turn;
     if (closing) throw new HostedCaptureDeferredError();
@@ -558,6 +564,9 @@ export function createSessionManager(
     await authorizeRoute(turn);
     if (!deps.state.claimTurn(turn.id, ownerId, LEASE_MS))
       throw new Error("Durable turn lease was lost.");
+    // Reuse only the current authorized snapshot. An expired reference
+    // cannot veto an otherwise valid turn or bypass the route checks above.
+    const background = turn.backgroundRef ? takeBackground(turn.backgroundRef) : undefined;
     const next = deps.state.transitionTurn(
       turn.id,
       ["queued"],
@@ -582,7 +591,6 @@ export function createSessionManager(
       activateHostedSmsCapture({ ...next.hostedCapture, sessionID, ownerId });
     }
     try {
-      const background = next.backgroundRef ? takeBackground(next.backgroundRef) : undefined;
       const res = await deps.opencode.session.promptAsync({
         path: { id: sessionID },
         query: { directory: deps.directory },
