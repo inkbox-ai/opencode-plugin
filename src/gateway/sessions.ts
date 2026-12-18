@@ -29,6 +29,7 @@ import {
   whatsappDestination,
 } from "../whatsapp-groups.js";
 import { explicitWhatsAppReplyState, hasExplicitWhatsAppReply } from "../whatsapp-native.js";
+import { takeBackground } from "./background.js";
 import {
   assertCompanionSize,
   COMPANION_MAX_BYTES,
@@ -581,10 +582,15 @@ export function createSessionManager(
       activateHostedSmsCapture({ ...next.hostedCapture, sessionID, ownerId });
     }
     try {
+      const background = next.backgroundRef ? takeBackground(next.backgroundRef) : undefined;
       const res = await deps.opencode.session.promptAsync({
         path: { id: sessionID },
         query: { directory: deps.directory },
-        body: { ...body, messageID: next.messageID } as never,
+        body: {
+          ...body,
+          messageID: next.messageID,
+          ...(background ? { background } : {}),
+        } as never,
       });
       const err = (res as any)?.error;
       if (err) throw new Error(`session.promptAsync failed: ${JSON.stringify(err).slice(0, 300)}`);
@@ -698,7 +704,7 @@ export function createSessionManager(
   }
 
   function includeContext(turn: DurableTurn): DurableTurn {
-    if (turn.contextIds) return turn;
+    if (turn.contextIds || turn.backgroundRef) return turn;
     const context = deps.state
       .listTurns()
       .filter(
@@ -894,9 +900,10 @@ export function createSessionManager(
             cc: [...(context.cc ?? [])],
           };
         }
-        const snapshotText =
-          snapshot.text +
-          (snapshot.notices?.length ? `\nNotices: ${JSON.stringify(snapshot.notices)}` : "");
+        const snapshotText = turn.backgroundRef
+          ? ""
+          : snapshot.text +
+            (snapshot.notices?.length ? `\nNotices: ${JSON.stringify(snapshot.notices)}` : "");
         if (
           !deps.state.claimTurn(turn.id, ownerId, LEASE_MS) ||
           deps.state.getTurn(turn.id)?.state === "interrupted"
@@ -911,14 +918,16 @@ export function createSessionManager(
             companion: {
               ...c,
               hydrated: true,
-              voiceNoteInSnapshot: snapshotHasVoiceNote(
-                c.voiceNoteEvent && voiceNoteMessage(c.voiceNoteEvent),
-                snapshot.entries,
-                // Slack snapshot text keeps the original message, including any leading mention.
-                (c.slack ? c.slack.rawText : c.rawText) ?? "",
-                // A Slack note is keyed by its verified archive source.
-                c.slack ? c.sourceId : c.voiceNoteEvent && voiceNoteSourceId(c.voiceNoteEvent),
-              ),
+              voiceNoteInSnapshot:
+                !turn.backgroundRef &&
+                snapshotHasVoiceNote(
+                  c.voiceNoteEvent && voiceNoteMessage(c.voiceNoteEvent),
+                  snapshot.entries,
+                  // Slack snapshot text keeps the original message, including any leading mention.
+                  (c.slack ? c.slack.rawText : c.rawText) ?? "",
+                  // A Slack note is keyed by its verified archive source.
+                  c.slack ? c.sourceId : c.voiceNoteEvent && voiceNoteSourceId(c.voiceNoteEvent),
+                ),
             },
           }),
         ])[0];
@@ -934,7 +943,7 @@ export function createSessionManager(
         history.historySourceIds?.includes(c.sourceId)
       )
         return deps.state.updateTurn(turn.id, { state: "delivered" }) ?? turn;
-      if (history.historySourceIds?.includes(c.sourceId))
+      if (!turn.backgroundRef && history.historySourceIds?.includes(c.sourceId))
         liveContent = `Current receipt: ${c.sourceId}; sender_access=${c.senderAccess ?? "unknown"}. Its message is in the initialization above.`;
     }
     if (!target) throw new Error("Companion reply target is unavailable.");
@@ -1776,7 +1785,7 @@ export function createSessionManager(
                 turn.replyTarget.conversationId === conversationId)),
         );
     },
-    async acceptCompanion(companion, text, target) {
+    async acceptCompanion(companion, text, target, backgroundRef) {
       if (closing) throw new Error("Gateway is closing; retry Companion delivery.");
       const chatKey = companionChatKey(
         companion.identityId,
@@ -1787,6 +1796,7 @@ export function createSessionManager(
       const candidate = makeTurn(chatKey, "capture", text, true, target, {
         id: `${chatKey}:event:${companion.sourceId}`,
         state: "hydrating",
+        backgroundRef,
         companion: { ...companion, content: text },
       });
       const existing = deps.state.getTurn(candidate.id);
@@ -2116,6 +2126,11 @@ export function createSessionManager(
           )
       )
         return;
+      if (msg.backgroundRef) {
+        turn.backgroundRef = msg.backgroundRef;
+        turn.burstKey = undefined;
+        turn.retryAt = undefined;
+      }
       if (turn.burstKey) {
         const previous = deps.state
           .listTurns()
@@ -2253,7 +2268,7 @@ export function createSessionManager(
       );
     },
 
-    async runHostedCapture(chatKey, text, capture) {
+    async runHostedCapture(chatKey, text, capture, backgroundRef) {
       if (closing) throw new HostedCaptureDeferredError();
       const existing = hostedMatch(capture);
       if (existing?.state === "completed") {
@@ -2267,6 +2282,7 @@ export function createSessionManager(
         existing ??
         makeTurn(chatKey, "capture", text, false, deps.state.getReplyTarget(chatKey), {
           hostedCapture: capture,
+          backgroundRef,
         });
       return promiseFor(turn, true);
     },
@@ -2287,12 +2303,16 @@ export function createSessionManager(
       return turn.state === "completed" ? "completed" : "pending";
     },
 
-    async runA2A(chatKey, text, context) {
+    async runA2A(chatKey, text, context, backgroundRef) {
       if (closing) return undefined;
       const existing = a2aMatch(context);
       if (existing?.state === "completed") return existing.output;
       return promiseFor(
-        existing ?? makeTurn(chatKey, "capture", text, false, undefined, { a2aContext: context }),
+        existing ??
+          makeTurn(chatKey, "capture", text, false, undefined, {
+            a2aContext: context,
+            backgroundRef,
+          }),
       );
     },
 

@@ -28,6 +28,7 @@ export type DurableTurnState =
   | "interrupted";
 
 export interface DurableTurn {
+  backgroundRef?: string;
   slackStopTargets?: string[];
   sourceIds?: string[];
   burstKey?: string;

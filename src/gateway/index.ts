@@ -2,6 +2,7 @@ import os from "node:os";
 import path from "node:path";
 import type { InkboxRuntime } from "../client.js";
 import type { ResolvedConfig } from "../config.js";
+import { persistentConversation } from "../conversation.js";
 import { bindHostState } from "../host/state.js";
 import type { HostClient as OpencodeClient } from "../host/types.js";
 import { checkOutboundRecipient } from "../permissions.js";
@@ -14,6 +15,7 @@ import {
 } from "../whatsapp-groups.js";
 import { reserveWhatsAppIngress, type WhatsAppIngressDisposition } from "../whatsapp-native.js";
 import { createA2AHandler } from "./a2a.js";
+import { rememberBackground } from "./background.js";
 import { createBurstBuffer } from "./burst.js";
 import { handleCommand } from "./commands.js";
 import { createContactResolver } from "./contacts.js";
@@ -473,6 +475,7 @@ export async function startGateway(opts: StartGatewayOptions): Promise<GatewayHa
           verified: true,
           eventType: event.eventType,
           requestId: event.requestId,
+          backgroundRef: event.backgroundRef,
         },
       }))
     )
@@ -482,6 +485,7 @@ export async function startGateway(opts: StartGatewayOptions): Promise<GatewayHa
   async function dispatchRegular(event: VerifiedEvent): Promise<boolean | undefined> {
     if (a2a.handles(event)) return a2a.handle(event);
     const wrapped = wrapSessions();
+    const acceptCompanion = wrapped.acceptCompanion?.bind(wrapped);
     return dispatchEvent(
       {
         config: opts.config,
@@ -489,7 +493,20 @@ export async function startGateway(opts: StartGatewayOptions): Promise<GatewayHa
         contacts,
         sessions: {
           ...wrapped,
-          handleInbound: (message) => deliveries.track(() => wrapped.handleInbound(message)),
+          handleInbound: (message) =>
+            deliveries.track(() =>
+              wrapped.handleInbound(
+                event.backgroundRef
+                  ? { ...message, backgroundRef: event.backgroundRef, contactMemories: [] }
+                  : message,
+              ),
+            ),
+          acceptCompanion:
+            acceptCompanion &&
+            ((turn, text, target) =>
+              event.backgroundRef
+                ? acceptCompanion(turn, text, target, event.backgroundRef)
+                : acceptCompanion(turn, text, target)),
           runCapture: async (key, text) => {
             let result: string | undefined;
             await deliveries.track(async () => {
@@ -501,9 +518,12 @@ export async function startGateway(opts: StartGatewayOptions): Promise<GatewayHa
         state,
         notify,
         logger,
-        bursts,
+        bursts: event.backgroundRef ? undefined : bursts,
         onExternal: g.externalEvents ? handleExternal : undefined,
-        onHostedCallEnded: (event) => hostedCalls.ingest(event),
+        onHostedCallEnded: (call) =>
+          hostedCalls.ingest(
+            event.backgroundRef ? { ...call, backgroundRef: event.backgroundRef } : call,
+          ),
         onInbound: inbound ? (event) => inbound.handle(event) : undefined,
       },
       event,
@@ -861,6 +881,24 @@ export async function startGateway(opts: StartGatewayOptions): Promise<GatewayHa
     dispatchVerified: async (id, event) => {
       if (!event.verified || event.provider !== "inkbox")
         throw new Error("Verified Inkbox admission is required.");
+      const delivery = event.body.hosted_delivery as Record<string, unknown> | undefined;
+      if (delivery && "conversation" in delivery) {
+        if (
+          !g.localDelivery ||
+          opts.opencode.protocol !== 2 ||
+          id !== event.body.id ||
+          event.eventType !== event.body.event_type
+        )
+          throw new Error("Expected a compatible hosted conversation.");
+        const body = structuredClone(event.body);
+        const { context } = await persistentConversation(
+          body,
+          (await opts.inkbox.getIdentity()).id,
+          g.contactMemories,
+        );
+        delete (body.hosted_delivery as Record<string, unknown>).conversation;
+        event = { ...event, body, backgroundRef: rememberBackground(context) };
+      }
       const data = event.body.data as { call?: { id?: string; mode?: string } } | undefined;
       const call =
         event.eventType === "call.ended" && data?.call?.mode === "hosted_agent"

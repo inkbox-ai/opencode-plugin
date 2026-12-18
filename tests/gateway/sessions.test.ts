@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ResolvedConfig } from "../../src/config.js";
 import { defaultGatewayConfig } from "../../src/config.js";
 import { createA2AHandler } from "../../src/gateway/a2a.js";
+import { rememberBackground } from "../../src/gateway/background.js";
 import {
   COMPANION_MAX_BYTES,
   type CompanionTurn,
@@ -779,6 +780,25 @@ function snapshot() {
 }
 
 describe("Companion durable host boundary", () => {
+  it("checks the Companion snapshot without saving a second copy of the trigger or history", async () => {
+    const d = makeManager();
+    const loadInitialization = vi.fn(async () => snapshot());
+    d.inkbox.getClient.mockResolvedValue({ companion: { loadInitialization } });
+    await d.mgr.acceptCompanion(
+      companion(),
+      "fresh request",
+      undefined,
+      rememberBackground("temporary history"),
+    );
+    await vi.waitFor(() => expect(d.opencode.session.promptAsync).toHaveBeenCalledOnce());
+    expect(loadInitialization).toHaveBeenCalledOnce();
+    const { body } = d.opencode.session.promptAsync.mock.calls[0][0];
+    expect(body.background).toBe("temporary history");
+    expect(body.parts[0].text).toContain("fresh request");
+    expect(JSON.stringify(d.state.listTurns())).not.toMatch(/temporary history|Historical Fred/);
+    await d.mgr.close();
+  });
+
   it("retains uncertain sends without replay and permits new Companion work after native completion", async () => {
     const d = makeManager();
     d.inkbox.getClient.mockResolvedValue({

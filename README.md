@@ -552,6 +552,14 @@ Install-time details:
 One identity gets one tunnel: don't run an always-on gateway on the same
 identity your CI live suites use, or they will contend for it.
 
+## Hosted conversation context
+
+On compatible hosted installations, OpenCode V2 can use recent conversation history and contact notes as read-only background for the current turn. The incoming message remains a separate request. The plugin does not import the background into your saved chat. If you disable contact memories, those memories are omitted.
+
+An isolated turn can use only the tools available for that delivery. For an incoming agent task, it can read that task and send a worker reply. It cannot start a new task. When scheduling is available, it can create, update or delete prompt schedules within the current permissions.
+
+Conversation deliveries require an Inkbox SDK with the `@inkbox/sdk/conversation` entry point. Existing deliveries without conversation context continue to work with the current dependency.
+
 ## Development
 
 ```bash

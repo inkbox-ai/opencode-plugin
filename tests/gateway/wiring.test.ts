@@ -1651,3 +1651,92 @@ it("defers a resolved voice note received while gateway dispatch is starting", a
     vi.useRealTimers();
   }
 });
+
+it("binds verified conversation context to one native submission and keeps it out of durable state", async (context) => {
+  const sdk = "@inkbox/sdk/conversation";
+  try {
+    await import(sdk);
+  } catch (error: any) {
+    if (
+      error.code === "ERR_PACKAGE_PATH_NOT_EXPORTED" ||
+      /Missing ".\/conversation" specifier/.test(error.message)
+    )
+      return context.skip();
+    throw error;
+  }
+  hooks.realSessions = true;
+  const { gateway, identity, opencode, dir, config } = await start(
+    undefined,
+    undefined,
+    undefined,
+    true,
+    true,
+  );
+  Object.assign(identity, { id: "agent" });
+  config.gateway.imessageThreadedReplies = true;
+  Object.assign(opencode, { protocol: 2 });
+  vi.stubEnv("INKBOX_HOSTED_ACTIVATION_ID", "active");
+  const id = "delivery";
+  const body = {
+    id,
+    event_type: "imessage.received",
+    message: {
+      chatKey: "chat",
+      from: "+15550000001",
+      channel: "imessage",
+      rawText: "live request",
+      text: "live request",
+      mediaPaths: [],
+      imessageSource: {
+        messageId: "live",
+        conversationId: "thread",
+        parentMessageId: null,
+        threadId: "thread",
+        rootMessageId: "live",
+      },
+    },
+    data: { message: { id: "live", direction: "inbound", conversation_id: "thread" } },
+    hosted_delivery: {
+      version: 1,
+      activation_id: "active",
+      event_id: id,
+      starts_agent: true,
+      conversation: {
+        version: 1,
+        mode: "persistent",
+        organization_id: "org",
+        identity_id: "agent",
+        activation_id: "active",
+        execution_id: "execution",
+        scope_revision: "scope",
+        channel: "imessage",
+        conversation_id: "thread",
+        trigger_id: id,
+        live_ids: ["live"],
+        history: [],
+        facts: ["one-turn-fact"],
+        memories: [],
+        recent: [],
+        truncated: false,
+      },
+    },
+  };
+  const event = {
+    provider: "inkbox",
+    verified: true,
+    body,
+    requestId: id,
+    eventType: body.event_type,
+    headers: {},
+  };
+  if (!gateway.dispatchVerified) throw new Error("Missing verified dispatch.");
+  await expect(gateway.dispatchVerified("other", event)).rejects.toThrow();
+  await gateway.dispatchVerified(id, event);
+  await gateway.dispatchVerified(id, event);
+  await vi.waitFor(() => expect(opencode.session.promptAsync).toHaveBeenCalledTimes(1));
+  const prompt = opencode.session.promptAsync.mock.calls[0]?.[0].body;
+  if (!prompt) throw new Error("Missing prompt.");
+  expect(prompt.background).toContain("one-turn-fact");
+  expect(JSON.stringify(prompt.parts)).not.toContain("one-turn-fact");
+  expect(JSON.stringify(createStateStore(dir).read())).not.toContain("one-turn-fact");
+});

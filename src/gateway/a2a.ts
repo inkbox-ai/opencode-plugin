@@ -42,6 +42,7 @@ const RETRY_MS = 5_000;
 const DRAIN_STALE_MS = 5_000;
 
 interface A2AEventData {
+  backgroundRef?: string;
   task_id: string;
   context_id: string;
   state?: string;
@@ -762,6 +763,7 @@ export function createA2AHandler(deps: {
           chatKey,
           `${marker}\n${INBOUND_TASK_DIRECTIVE}\n${body}`.trim(),
           context,
+          ...(data.backgroundRef ? [data.backgroundRef] : []),
         );
       } catch (error) {
         if (!runFailed(data, priorFailed) || registry(deps.state)[key]?.replyIntentFenced)
@@ -936,6 +938,7 @@ export function createA2AHandler(deps: {
         const task = await id.a2aTask(data.task_id);
         const normalized = authoritativeA2AData(task, { ...data, message_id: messageId });
         if (!normalized) return;
+        normalized.backgroundRef = event.backgroundRef;
         const canceled = canceledTasks.get(data.task_id);
         if (canceled) {
           if (
