@@ -1744,8 +1744,8 @@ it("binds verified conversation context to one native submission and keeps it ou
   const prompt = opencode.session.promptAsync.mock.calls[0]?.[0].body;
   if (!prompt) throw new Error("Missing prompt.");
   expect(refreshHostedConversation).toHaveBeenCalledWith({ activationId: "active", eventId: id });
-  const { preparePersistentConversation } = await import(sdk);
-  const binding = preparePersistentConversation(refreshed, "agent", "active");
+  const { persistentConversation } = await import("../../src/conversation.js");
+  const binding = await persistentConversation(refreshed, "agent");
   expect(store.read().sessionScopes?.chat).toBe(binding.session_key);
   expect(store.getSession("chat")).not.toBe("legacy-session");
   expect(prompt.background).toContain("fresh-turn-fact");
