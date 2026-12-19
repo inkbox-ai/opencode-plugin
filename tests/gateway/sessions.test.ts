@@ -5176,6 +5176,130 @@ describe("hosted context recovery", () => {
     });
   }
 
+  it.for(["available", "webhook", "timeout", "revoked", "superseded", "restart"])(
+    "requires positive hosted task handoff before acknowledgement (%s)",
+    async (scenario, t) => {
+      if (!(await load())) return t.skip();
+      vi.stubEnv("INKBOX_HOSTED_ACTIVATION_ID", "active");
+      vi.useFakeTimers();
+      const d = makeManager();
+      d.config.gateway.localDelivery = true;
+      let latest = "message";
+      const task = () => ({
+        id: "task",
+        contextId: "context",
+        state: "working",
+        messages: [{ role: "caller", messageId: latest, parts: [{ text: "Hello" }] }],
+      });
+      const a2aReply = vi.fn(async (_taskId: string, _reply: { intent: string }) => task());
+      if (scenario === "restart") a2aReply.mockRejectedValueOnce(new Error("unavailable"));
+      const refreshHostedConversation = vi.fn(async () => ({
+        id: "event",
+        event_type: "a2a.task.created",
+        data: { task_id: "task", context_id: "context", message_id: latest },
+        hosted_delivery: {
+          version: 1,
+          activation_id: "active",
+          event_id: "event",
+          starts_agent: true,
+        },
+      }));
+      refreshHostedConversation.mockRejectedValueOnce({
+        statusCode: scenario === "revoked" ? 410 : 404,
+      });
+      Object.assign(d.identity, {
+        a2aReply,
+        refreshHostedConversation,
+        a2aTask: vi.fn(async () => task()),
+        async *iterA2ATasks() {
+          yield task();
+        },
+      });
+      const open = () =>
+        createA2AHandler({
+          inkbox: d.inkbox as never,
+          sessions: d.mgr,
+          state: d.state,
+          logger: d.logger,
+          config: d.config,
+        });
+      let handler = open();
+      const entry = () => (d.state.read().a2aTasks as any)["task:message"];
+      try {
+        if (scenario === "webhook") {
+          const event = {
+            provider: "inkbox",
+            verified: true,
+            eventType: "a2a.task.created",
+            headers: {},
+            body: {
+              id: "event",
+              data: { task_id: "task", context_id: "context", message_id: latest },
+            },
+          };
+          await handler.handle(event);
+          await handler.handle(event);
+        } else await handler.catchUp();
+        const available = scenario === "available" || scenario === "webhook";
+        if (scenario !== "revoked") {
+          await vi.waitFor(() =>
+            expect(d.state.listTurns()[0]).toMatchObject({ state: "queued", retryCount: 1 }),
+          );
+          expect(a2aReply).not.toHaveBeenCalled();
+          expect(d.opencode.session.promptAsync).not.toHaveBeenCalled();
+          const deadline = d.state.listTurns()[0].refreshDeadline!;
+          expect(deadline).toBe(entry().createdAt + 3_600_000);
+          if (scenario === "superseded") latest = "new";
+          if (!available) vi.setSystemTime(deadline);
+          await vi.advanceTimersByTimeAsync(250);
+        }
+        if (scenario === "restart") {
+          await vi.waitFor(() => expect(a2aReply).toHaveBeenCalledOnce());
+          expect(entry().handoffFailed).toBe(true);
+          await handler.close();
+          handler = open();
+          await handler.catchUp();
+        }
+        await vi.waitFor(() => expect(entry().state).toBe("finalized"));
+        if (available) {
+          expect(a2aReply).toHaveBeenCalledWith(
+            "task",
+            expect.objectContaining({
+              intent: "progress",
+              expectedCallerMessageId: "message",
+              messageId: expect.stringMatching(/^[a-f0-9]{64}$/),
+            }),
+          );
+          expect(a2aReply.mock.calls.map(([, reply]) => reply.intent)).toEqual([
+            "progress",
+            "complete",
+          ]);
+          expect(d.opencode.session.promptAsync).toHaveBeenCalledOnce();
+        } else {
+          expect(d.opencode.session.promptAsync).not.toHaveBeenCalled();
+          expect(refreshHostedConversation).toHaveBeenCalledOnce();
+          expect(d.state.listTurns()).toHaveLength(1);
+          expect(d.state.listTurns()[0]).toMatchObject({ state: "failed", executionFenced: true });
+          if (scenario === "superseded") expect(a2aReply).not.toHaveBeenCalled();
+          else {
+            expect(a2aReply).toHaveBeenCalledTimes(scenario === "restart" ? 2 : 1);
+            expect(a2aReply).toHaveBeenLastCalledWith(
+              "task",
+              expect.objectContaining({
+                intent: "fail",
+                expectedCallerMessageId: "message",
+              }),
+            );
+          }
+        }
+      } finally {
+        await handler.close();
+        await d.mgr.close();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("keeps a discovered task queued until the server proves it is plain", async (t) => {
     if (!(await load())) return t.skip();
     vi.stubEnv("INKBOX_HOSTED_ACTIVATION_ID", "active");

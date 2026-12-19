@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { ActiveA2ATurn } from "../a2a-context.js";
 import { findDelegationByTask } from "../a2a-delegations.js";
 import {
@@ -10,6 +11,7 @@ import {
 } from "../a2a-progress.js";
 import type { InkboxRuntime } from "../client.js";
 import type { ResolvedConfig } from "../config.js";
+import { BackgroundUnavailable } from "./background.js";
 import { ModelTurnError } from "./model-failure.js";
 import type { StateStore } from "./state.js";
 import type { GatewayLogger, SessionManager, VerifiedEvent } from "./types.js";
@@ -62,6 +64,7 @@ interface RegistryEntry {
   state: "queued" | "running" | "finalized";
   data: A2AEventData;
   replyIntentFenced?: boolean;
+  handoffFailed?: boolean;
   generation?: number;
   createdAt: number;
   updatedAt: number;
@@ -154,6 +157,7 @@ function persist(
         state: status,
         data,
         replyIntentFenced: current[key]?.replyIntentFenced,
+        handoffFailed: current[key]?.handoffFailed,
         generation,
         createdAt: current[key]?.createdAt ?? now,
         updatedAt: now,
@@ -420,11 +424,14 @@ export function createA2AHandler(deps: {
     return serializeTask(data.task_id, async () => {
       let progress = ensureProgressRecord(data);
       if (closing || settlingTasks.has(data.task_id)) return false;
-      if (progress.acknowledgementDelivered) return true;
+      const hosted = needsHandoff(data);
+      if (!hosted && progress.acknowledgementDelivered) return true;
       const id = await identity();
       const task = await id.a2aTask(data.task_id);
+      if (hosted && !authoritativeA2AData(task, data)) throw new BackgroundUnavailable("revoked");
       if (TURN_STOPPED.has(normalizedState(task.state))) return false;
       if (closing || settlingTasks.has(data.task_id)) return false;
+      if (progress.acknowledgementDelivered) return true;
       if (workerTexts(task).includes(progress.acknowledgementText)) {
         progress = { ...progress, acknowledgementDelivered: true };
         saveProgress(deps.state, progress);
@@ -435,6 +442,21 @@ export function createA2AHandler(deps: {
         await id.a2aReply(data.task_id, {
           intent: "progress",
           text: progress.acknowledgementText,
+          ...(hosted
+            ? {
+                expectedCallerMessageId: data.message_id,
+                messageId: createHash("sha256")
+                  .update(
+                    JSON.stringify([
+                      data.task_id,
+                      data.message_id,
+                      "progress",
+                      progress.acknowledgementText,
+                    ]),
+                  )
+                  .digest("hex"),
+              }
+            : {}),
         });
       } catch (error) {
         deps.logger.warn("a2a.acknowledgement_failed", {
@@ -699,6 +721,66 @@ export function createA2AHandler(deps: {
     return [...failedTurnIds(data)].some((turnId) => !priorFailed.has(turnId));
   }
 
+  function needsHandoff(data: A2AEventData): boolean {
+    return Boolean(
+      data.backgroundRef ||
+        (deps.config?.gateway.localDelivery && process.env.INKBOX_HOSTED_ACTIVATION_ID),
+    );
+  }
+
+  function failedHandoff(key: string, data: A2AEventData): boolean {
+    // The turn is written first. Cover a crash before the registry catches up.
+    return Boolean(
+      registry(deps.state)[key]?.handoffFailed ||
+        deps.state
+          .listTurns()
+          .some(
+            (turn) =>
+              turn.state === "failed" &&
+              turn.failureCode === "native_dispatch_failed" &&
+              turn.executionFenced &&
+              turn.a2aContext?.taskId === data.task_id &&
+              turn.a2aContext.messageId === data.message_id,
+          ),
+    );
+  }
+
+  async function finishHandoffFailure(key: string, data: A2AEventData): Promise<void> {
+    const current = registry(deps.state);
+    const entry = current[key];
+    if (!entry || entry.replyIntentFenced || entry.state === "finalized") return;
+    deps.state.update({ a2aTasks: { ...current, [key]: { ...entry, handoffFailed: true } } });
+    const taskId = data.task_id;
+    // Never replay native work for this message. If the reply response is lost,
+    // a fresh task read and the server's caller guard make the retry safe.
+    for (let attempt = 0; !closing && !settlingTasks.has(taskId); attempt++) {
+      try {
+        const id = await identity();
+        const task = await id.a2aTask(taskId);
+        if (closing || settlingTasks.has(taskId)) return;
+        if (authoritativeA2AData(task, data)) {
+          // Older SDKs silently discard expectedCallerMessageId.
+          const sdk = "@inkbox/sdk/conversation";
+          await import(sdk);
+          if (closing || settlingTasks.has(taskId) || registry(deps.state)[key]?.replyIntentFenced)
+            return;
+          await id.a2aReply(taskId, {
+            intent: "fail",
+            expectedCallerMessageId: data.message_id,
+            text: "The worker could not obtain the task context before dispatch.",
+          });
+        }
+        persist(deps.state, key, data, "finalized");
+        if (latestTaskEntry(deps.state, taskId)?.messageId === data.message_id)
+          await settleProgress(taskId);
+        return;
+      } catch {
+        deps.logger.warn("a2a.handoff_failure_pending", { taskId });
+        await waitForRetry(taskId, Math.min(60_000, RETRY_MS * 2 ** Math.min(attempt, 4)));
+      }
+    }
+  }
+
   async function runTurn(
     key: string,
     data: A2AEventData,
@@ -706,33 +788,37 @@ export function createA2AHandler(deps: {
   ): Promise<void> {
     const id = await identity();
     const taskId = data.task_id;
-    if (initialAcknowledgementDelayMs > 0) {
-      await waitForRetry(taskId, initialAcknowledgementDelayMs);
-    }
-    while (!closing) {
-      try {
-        if (await ensureAcknowledgement(data)) break;
-      } catch (error) {
-        deps.logger.warn("a2a.acknowledgement_retry_failed", {
-          taskId,
-          error: String(error),
-        });
+    const hosted = needsHandoff(data);
+    if (failedHandoff(key, data)) return finishHandoffFailure(key, data);
+    if (!hosted) {
+      if (initialAcknowledgementDelayMs > 0) {
+        await waitForRetry(taskId, initialAcknowledgementDelayMs);
       }
-      if (settlingTasks.has(taskId)) return;
-      try {
-        const task = await id.a2aTask(taskId);
-        if (TURN_STOPPED.has(normalizedState(task.state))) {
-          await settleProgress(taskId);
-          persist(deps.state, key, data, "finalized");
-          return;
+      while (!closing) {
+        try {
+          if (await ensureAcknowledgement(data)) break;
+        } catch (error) {
+          deps.logger.warn("a2a.acknowledgement_retry_failed", {
+            taskId,
+            error: String(error),
+          });
         }
-      } catch (error) {
-        deps.logger.warn("a2a.task_state_retry_failed", { taskId, error: String(error) });
+        if (settlingTasks.has(taskId)) return;
+        try {
+          const task = await id.a2aTask(taskId);
+          if (TURN_STOPPED.has(normalizedState(task.state))) {
+            await settleProgress(taskId);
+            persist(deps.state, key, data, "finalized");
+            return;
+          }
+        } catch (error) {
+          deps.logger.warn("a2a.task_state_retry_failed", { taskId, error: String(error) });
+        }
+        await waitForRetry(taskId, RETRY_MS);
       }
-      await waitForRetry(taskId, RETRY_MS);
+      if (closing) return;
+      ensureProgressSupervisor(taskId);
     }
-    if (closing) return;
-    ensureProgressSupervisor(taskId);
     const chatKey = `a2a:${id.id}:${data.context_id}`;
     const context: ActiveA2ATurn = {
       taskId,
@@ -759,13 +845,29 @@ export function createA2AHandler(deps: {
       let reply: string | undefined;
       const priorFailed = failedTurnIds(data);
       try {
-        reply = await deps.sessions.runA2A(
-          chatKey,
-          `${marker}\n${INBOUND_TASK_DIRECTIVE}\n${body}`.trim(),
-          context,
-          ...(data.backgroundRef ? [data.backgroundRef] : []),
-        );
+        const prompt = `${marker}\n${INBOUND_TASK_DIRECTIVE}\n${body}`.trim();
+        if (hosted) {
+          reply = await deps.sessions.runA2A(chatKey, prompt, context, data.backgroundRef, {
+            deadline: registry(deps.state)[key].createdAt + 60 * 60_000,
+            async ready() {
+              if (closing || settlingTasks.has(taskId))
+                throw new BackgroundUnavailable("transient");
+              try {
+                if (!(await ensureAcknowledgement(data)))
+                  throw new BackgroundUnavailable("transient");
+                ensureProgressSupervisor(taskId);
+              } catch (error) {
+                throw error instanceof BackgroundUnavailable
+                  ? error
+                  : new BackgroundUnavailable("transient");
+              }
+            },
+          });
+        } else {
+          reply = await deps.sessions.runA2A(chatKey, prompt, context);
+        }
       } catch (error) {
+        if (failedHandoff(key, data)) return finishHandoffFailure(key, data);
         if (!runFailed(data, priorFailed) || registry(deps.state)[key]?.replyIntentFenced)
           throw error;
         deps.logger.error("a2a.turn_failed", { taskId, error: String(error) });
@@ -840,6 +942,30 @@ export function createA2AHandler(deps: {
     });
     active = { key, taskId: data.task_id, contextId: data.context_id, task };
     running.set(key, active);
+  }
+
+  async function admit(key: string, data: A2AEventData, source: "new" | "duplicate" | "catchup") {
+    // Hosted acknowledgement belongs to the queue owner after a positive
+    // refresh. Webhook retries and both startup scans share this gate.
+    if (needsHandoff(data) || failedHandoff(key, data)) {
+      start(key, data);
+      return;
+    }
+    let acknowledged = false;
+    if (source === "duplicate") {
+      acknowledged = Boolean(progressRegistry(deps.state)[data.task_id]?.acknowledgementDelivered);
+    } else {
+      try {
+        acknowledged = await ensureAcknowledgement(data);
+      } catch (error) {
+        deps.logger.warn("a2a.acknowledgement_attempt_failed", {
+          taskId: data.task_id,
+          error: String(error),
+        });
+      }
+    }
+    if (source === "catchup") ensureProgressSupervisor(data.task_id);
+    start(key, data, acknowledged ? 0 : RETRY_MS);
   }
 
   return {
@@ -963,22 +1089,8 @@ export function createA2AHandler(deps: {
         ensureProgressRecord(normalized);
         admission = { key, data: normalized, existing: false };
       });
-      if (!admission) return true;
-      if (admission.existing) {
-        const acknowledged = progressRegistry(deps.state)[data.task_id]?.acknowledgementDelivered;
-        start(admission.key, admission.data, acknowledged ? 0 : RETRY_MS);
-        return true;
-      }
-      let acknowledged = false;
-      try {
-        acknowledged = await ensureAcknowledgement(admission.data);
-      } catch (error) {
-        deps.logger.warn("a2a.acknowledgement_attempt_failed", {
-          taskId: data.task_id,
-          error: String(error),
-        });
-      }
-      start(admission.key, admission.data, acknowledged ? 0 : RETRY_MS);
+      if (admission)
+        await admit(admission.key, admission.data, admission.existing ? "duplicate" : "new");
       return true;
     },
 
@@ -1000,6 +1112,10 @@ export function createA2AHandler(deps: {
       const resumedTaskIds = new Set<string>();
       for (const [key, entry] of persistedEntries) {
         if (entry.state === "finalized") continue;
+        if (!entry.replyIntentFenced && failedHandoff(key, entry.data)) {
+          start(key, entry.data);
+          continue;
+        }
         try {
           const task = await id.a2aTask(entry.taskId);
           if (TURN_STOPPED.has(normalizedState(task.state))) {
@@ -1024,17 +1140,7 @@ export function createA2AHandler(deps: {
             resumedTaskIds.add(entry.taskId);
             persist(deps.state, key, normalized, entry.state);
             ensureProgressRecord(normalized);
-            let acknowledged = false;
-            try {
-              acknowledged = await ensureAcknowledgement(normalized);
-            } catch (error) {
-              deps.logger.warn("a2a.acknowledgement_attempt_failed", {
-                taskId: entry.taskId,
-                error: String(error),
-              });
-            }
-            ensureProgressSupervisor(entry.taskId);
-            start(key, normalized, acknowledged ? 0 : RETRY_MS);
+            await admit(key, normalized, "catchup");
           }
         } catch (error) {
           deps.logger.warn("a2a.registry_reconcile_failed", {
@@ -1071,17 +1177,7 @@ export function createA2AHandler(deps: {
             if (registry(deps.state)[key]) continue;
             persist(deps.state, key, data, "queued");
             ensureProgressRecord(data);
-            let acknowledged = false;
-            try {
-              acknowledged = await ensureAcknowledgement(data);
-            } catch (error) {
-              deps.logger.warn("a2a.acknowledgement_attempt_failed", {
-                taskId: data.task_id,
-                error: String(error),
-              });
-            }
-            ensureProgressSupervisor(data.task_id);
-            start(key, data, acknowledged ? 0 : RETRY_MS);
+            await admit(key, data, "catchup");
           }
         }
       } catch (error) {

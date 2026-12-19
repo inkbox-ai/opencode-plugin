@@ -187,6 +187,7 @@ export function createSessionManager(
 ): SessionManager & { acceptCompanion: NonNullable<SessionManager["acceptCompanion"]> } {
   const keys = new Map<string, PerKey>();
   const waiters = new Map<string, TurnWaiter[]>();
+  const handoffs = new Map<string, () => Promise<void>>();
   const ownerId = randomUUID();
   let closing = false;
   const activity = createSlackActivity(
@@ -547,9 +548,13 @@ export function createSessionManager(
     turn = includeContext(turn);
     const body = await promptBody(turn);
     if (turn.companion) assertCompanionSize(JSON.stringify(body));
+    const deadline = turn.a2aContext && turn.refreshDeadline;
+    if (deadline && Date.now() >= deadline) throw new BackgroundUnavailable("transient");
     const conversation = await refreshBackground(deps, turn);
     if (conversation && deps.opencode.protocol !== 2)
       throw new Error("Expected a compatible hosted conversation.");
+    if (deadline && Date.now() >= deadline) throw new BackgroundUnavailable("transient");
+    await handoffs.get(turn.id)?.();
     const background = conversation?.context;
     const sessionID = await ensureSession(turn.chatKey, turn, conversation?.session_key);
     // Native counters are process-local, so wall time alone is insufficient
@@ -1397,13 +1402,14 @@ export function createSessionManager(
         ["hydrating", "queued", "completed", "submitted"].includes(latest.state)
       ) {
         const retryCount = (latest.retryCount ?? 0) + 1;
-        // A task can be discovered before handoff. Neither a legacy 404 nor
-        // an unverifiable response authorizes plain execution or a task failure.
+        // A 404 is inconclusive. At the deadline the task owner must recheck
+        // authorization before taking any terminal action.
         const background = err instanceof BackgroundUnavailable && latest.state === "queued";
         const refreshDeadline = latest.refreshDeadline ?? Date.now() + 60 * 60_000;
         const exhausted = background
           ? err.kind === "revoked" ||
-            (!latest.a2aContext && (err.kind === "invalid" || Date.now() >= refreshDeadline))
+            Date.now() >= refreshDeadline ||
+            (!latest.a2aContext && err.kind === "invalid")
           : (retryCount > 5 || failureCode) && !retryableRead(err);
         if (exhausted) {
           deps.state.updateTurn(id, {
@@ -1422,12 +1428,15 @@ export function createSessionManager(
           settle(id, undefined, err);
           return;
         }
-        const retryAt = Date.now() + Math.min(60_000, POLL_MS * 2 ** Math.min(retryCount - 1, 8));
+        const retryAt = Math.min(
+          Date.now() + Math.min(60_000, POLL_MS * 2 ** Math.min(retryCount - 1, 8)),
+          background && latest.a2aContext ? refreshDeadline : Infinity,
+        );
         deps.state.updateTurn(id, {
           retryCount,
           retryAt,
           error: String(err),
-          ...(background && !latest.a2aContext ? { refreshDeadline } : {}),
+          ...(background ? { refreshDeadline } : {}),
         });
         const timer = setTimeout(() => {
           const pending = deps.state.getTurn(id);
@@ -2335,17 +2344,28 @@ export function createSessionManager(
       return turn.state === "completed" ? "completed" : "pending";
     },
 
-    async runA2A(chatKey, text, context, backgroundRef) {
+    async runA2A(chatKey, text, context, backgroundRef, handoff) {
       if (closing) return undefined;
       const existing = a2aMatch(context);
       if (existing?.state === "completed") return existing.output;
-      return promiseFor(
+      const turn =
         existing ??
-          makeTurn(chatKey, "capture", text, false, undefined, {
-            a2aContext: context,
-            backgroundRef,
-          }),
-      );
+        makeTurn(chatKey, "capture", text, false, undefined, {
+          a2aContext: context,
+          backgroundRef,
+          refreshDeadline: handoff?.deadline,
+        });
+      if (handoff && turn.state === "queued") {
+        // Also cap legacy queued turns, which had no durable deadline.
+        if (existing && !existing.refreshDeadline)
+          deps.state.updateTurn(turn.id, { refreshDeadline: handoff.deadline });
+        handoffs.set(turn.id, handoff.ready);
+      }
+      try {
+        return await promiseFor(turn);
+      } finally {
+        handoffs.delete(turn.id);
+      }
     },
 
     summarizeA2AProgress,

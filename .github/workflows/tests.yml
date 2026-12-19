@@ -28,6 +28,27 @@ jobs:
       - run: python3 -m unittest tests/live/test_a2a_preflight.py
       - run: pnpm build
 
+      # Keep the published dependency floor above. Exercise hosted recovery
+      # against an immutable SDK checkout until the conversation export ships.
+      - name: Check out conversation SDK
+        uses: actions/checkout@v7
+        with:
+          repository: inkbox-ai/inkbox
+          ref: 767cb60af24b0b922d6f410914ae52c95d14a937
+          path: sdk-candidate
+          sparse-checkout: sdk/typescript
+          persist-credentials: false
+      - name: Verify hosted recovery with the candidate SDK
+        run: |
+          sdk="$GITHUB_WORKSPACE/sdk-candidate/sdk/typescript"
+          npm ci --ignore-scripts --prefix "$sdk"
+          npm run build --prefix "$sdk"
+          mv node_modules/@inkbox/sdk node_modules/@inkbox/sdk-floor
+          ln -s "$sdk" node_modules/@inkbox/sdk
+          node --input-type=module -e 'import { refreshConversation } from "@inkbox/sdk/conversation"'
+          node_modules/.bin/vitest run --no-file-parallelism tests/conversation.test.ts \
+            tests/gateway/sessions.test.ts tests/gateway/wiring.test.ts tests/gateway/a2a.test.ts
+
   # Same contract suite canary runs on a schedule, but here it gates PRs so a
   # host bump that breaks the plugin interface is visible at review time.
   contract-latest:
