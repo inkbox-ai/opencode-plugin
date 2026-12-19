@@ -169,6 +169,7 @@ function replayEvent(event: CallEndedWebhookPayload): CallEndedWebhookPayload {
   return {
     id: bounded(source.id, 256) ?? `call:${bounded(call.id, 256) ?? "unknown"}`,
     event_type: "call.ended",
+    ...(source.backgroundRef ? { backgroundRef: source.backgroundRef } : {}),
     timestamp: bounded(source.timestamp, 128) ?? new Date().toISOString(),
     data: {
       call: {

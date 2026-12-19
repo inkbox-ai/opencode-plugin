@@ -51,6 +51,7 @@ const tmpDirs: string[] = [];
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   delete process.env.INKBOX_OPENCODE_HOME;
   for (const dir of tmpDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -601,7 +602,7 @@ describe("durable async turns", () => {
     expect(d.identity.sendText).toHaveBeenCalledOnce();
   });
 
-  it("submits a durable queued turn after restart", async () => {
+  it("submits a plain durable queued turn after restart", async () => {
     const d = makeManager();
     const now = Date.now();
     d.state.saveTurn({
@@ -618,6 +619,7 @@ describe("durable async turns", () => {
 
     await d.mgr.catchUp();
     await vi.waitFor(() => expect(d.state.getTurn("msg_queued")?.state).toBe("completed"));
+    expect(d.state.getTurn("msg_queued")?.backgroundRef).toBeUndefined();
     expect(d.opencode.session.promptAsync).toHaveBeenCalledOnce();
   });
 
@@ -779,6 +781,69 @@ function snapshot() {
 }
 
 describe("Companion durable host boundary", () => {
+  it("checks the Companion snapshot without saving a second copy of the trigger or history", async (t) => {
+    const sdk = "@inkbox/sdk/conversation";
+    const { conversationReference } = await import(sdk).catch((error) => {
+      if (
+        error.code === "ERR_PACKAGE_PATH_NOT_EXPORTED" ||
+        /Missing ".\/conversation" specifier/.test(error.message)
+      )
+        return t.skip();
+      throw error;
+    });
+    const d = makeManager();
+    vi.stubEnv("INKBOX_HOSTED_ACTIVATION_ID", "active");
+    d.config.gateway.localDelivery = true;
+    Object.assign(d.opencode, { protocol: 2 });
+    const event = {
+      id: "event",
+      event_type: "message.received",
+      data: { message: { id: "live", direction: "inbound", thread_id: "conversation-1" } },
+      hosted_delivery: {
+        version: 1,
+        starts_agent: true,
+        activation_id: "active",
+        event_id: "event",
+        conversation: {
+          version: 1,
+          mode: "persistent",
+          activation_id: "active",
+          trigger_id: "event",
+          identity_id: d.identity.id,
+          organization_id: "org",
+          execution_id: "run",
+          scope_revision: "revision",
+          channel: "email",
+          conversation_id: "conversation-1",
+          live_ids: ["live"],
+          history: [],
+          facts: ["previous"],
+          memories: [],
+          recent: [],
+          truncated: false,
+        },
+      },
+    };
+    const reference = conversationReference(event);
+    event.hosted_delivery.conversation.facts = ["temporary history"];
+    const refreshHostedConversation = vi.fn(async () => event);
+    Object.assign(d.identity, { refreshHostedConversation });
+    const loadInitialization = vi.fn(async () => snapshot());
+    d.inkbox.getClient.mockResolvedValue({ companion: { loadInitialization } });
+    await d.mgr.acceptCompanion(companion(), "fresh request", undefined, reference);
+    await vi.waitFor(() => expect(d.opencode.session.promptAsync).toHaveBeenCalledOnce());
+    expect(loadInitialization).toHaveBeenCalledOnce();
+    const { body } = d.opencode.session.promptAsync.mock.calls[0][0];
+    expect(refreshHostedConversation).toHaveBeenCalledWith({
+      activationId: "active",
+      eventId: "event",
+    });
+    expect(body.background).toContain("temporary history");
+    expect(body.parts[0].text).toContain("fresh request");
+    expect(JSON.stringify(d.state.listTurns())).not.toMatch(/temporary history|Historical Fred/);
+    await d.mgr.close();
+  });
+
   it("retains uncertain sends without replay and permits new Companion work after native completion", async () => {
     const d = makeManager();
     d.inkbox.getClient.mockResolvedValue({
@@ -5096,4 +5161,110 @@ it("records a computer event before settling its delivery and refuses one during
   await deliver("evt-closing");
   await vi.waitFor(() => expect(delivery.status("evt-closing")).toBe("uncertain"));
   expect(d.state.listTurns()).toHaveLength(1);
+});
+
+describe("hosted context recovery", () => {
+  const sdk = "@inkbox/sdk/conversation";
+  async function load() {
+    return import(sdk).catch((error) => {
+      if (
+        error.code === "ERR_PACKAGE_PATH_NOT_EXPORTED" ||
+        /Missing ".\/conversation" specifier/.test(error.message)
+      )
+        return undefined;
+      throw error;
+    });
+  }
+
+  it("keeps a discovered task queued until the server proves it is plain", async (t) => {
+    if (!(await load())) return t.skip();
+    vi.stubEnv("INKBOX_HOSTED_ACTIVATION_ID", "active");
+    vi.useFakeTimers();
+    const d = makeManager();
+    d.config.gateway.localDelivery = true;
+    const refreshHostedConversation = vi.fn(async () => ({
+      id: "event",
+      event_type: "a2a.task.created",
+      data: { task_id: "task", context_id: "context", message_id: "message" },
+      hosted_delivery: {
+        version: 1,
+        activation_id: "active",
+        event_id: "event",
+        starts_agent: true,
+      },
+    }));
+    for (const statusCode of [404, 503, undefined, 503, 503, 503])
+      refreshHostedConversation.mockRejectedValueOnce(
+        Object.assign(new Error("private"), { statusCode }),
+      );
+    Object.assign(d.identity, { refreshHostedConversation });
+    try {
+      const run = d.mgr.runA2A("a2a:context", "task", {
+        taskId: "task",
+        messageId: "message",
+        contextId: "context",
+        replyIntentCommitted: false,
+      });
+      for (let i = 1; i <= 6; i++) {
+        await vi.waitFor(() =>
+          expect(d.state.listTurns()[0]).toMatchObject({ state: "queued", retryCount: i }),
+        );
+        if (i < 6) await vi.advanceTimersByTimeAsync(250 * 2 ** (i - 1));
+      }
+      expect(JSON.stringify(d.state.listTurns())).not.toContain("private");
+      expect(d.opencode.session.promptAsync).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.waitFor(() => expect(d.opencode.session.promptAsync).toHaveBeenCalledOnce());
+      expect(await run).toBe("reply");
+    } finally {
+      await d.mgr.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it.for([410, 503])(
+    "reports a definite dispatch failure for a revoked or exhausted message (%i)",
+    async (statusCode, t) => {
+      if (!(await load())) return t.skip();
+      vi.stubEnv("INKBOX_HOSTED_ACTIVATION_ID", "active");
+      vi.useFakeTimers();
+      let work!: DeliveryWork;
+      const d = makeManager(undefined, (deps) => {
+        work = new DeliveryWork(deps.state);
+        return createSessionManager({ ...deps, state: work.state });
+      });
+      d.config.gateway.localDelivery = true;
+      Object.assign(d.opencode, { protocol: 2 });
+      const refreshHostedConversation = vi.fn().mockRejectedValue({ statusCode });
+      Object.assign(d.identity, { refreshHostedConversation });
+      const reference = JSON.stringify([1, "active", "event", "digest"]);
+      try {
+        expect(
+          await work.dispatch("event", async () => {
+            await work.track(() => d.mgr.handleInbound(sms("hi", { backgroundRef: reference })));
+            return true;
+          }),
+        ).toBe("pending");
+        if (statusCode === 503) {
+          for (let i = 1; i <= 6; i++) {
+            await vi.waitFor(() => expect(refreshHostedConversation).toHaveBeenCalledTimes(i));
+            if (i < 6) await vi.advanceTimersByTimeAsync(250 * 2 ** (i - 1));
+          }
+          expect(work.status("event")).toBe("pending");
+          expect(refreshHostedConversation).toHaveBeenCalledTimes(6);
+          vi.setSystemTime(Date.now() + 3_600_000);
+          await vi.advanceTimersByTimeAsync(10_000);
+        }
+        await vi.waitFor(() =>
+          expect(work.status("event")).toEqual({ state: "failed", code: "native_dispatch_failed" }),
+        );
+        if (statusCode === 410) expect(refreshHostedConversation).toHaveBeenCalledOnce();
+        expect(d.opencode.session.promptAsync).not.toHaveBeenCalled();
+        expect(d.identity.sendText).not.toHaveBeenCalled();
+      } finally {
+        await d.mgr.close();
+        vi.useRealTimers();
+      }
+    },
+  );
 });

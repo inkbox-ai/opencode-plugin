@@ -270,12 +270,19 @@ export function createHostedCallCompletion(deps: HostedCallCompletionDeps) {
           }
           throw new Error("OpenCode hosted-call settlement is unavailable.");
         }
-        return deps.sessions.runHostedCapture(chatKey, frameCapture("voice_call_ended", prompt), {
-          identityId,
-          callId: call.id,
-          phase,
-          expectedTarget: remote,
-        });
+        return deps.sessions.runHostedCapture(
+          chatKey,
+          frameCapture("voice_call_ended", prompt),
+          {
+            identityId,
+            callId: call.id,
+            phase,
+            expectedTarget: remote,
+          },
+          ...("backgroundRef" in event && typeof event.backgroundRef === "string"
+            ? [event.backgroundRef]
+            : []),
+        );
       };
 
       const runCorrection = async (): Promise<boolean> => {
@@ -442,7 +449,7 @@ export function createHostedCallCompletion(deps: HostedCallCompletionDeps) {
   }
 
   return {
-    async ingest(event: CallEndedWebhookPayload): Promise<void> {
+    async ingest(event: CallEndedWebhookPayload & { backgroundRef?: string }): Promise<void> {
       if (event.data.call.mode !== "hosted_agent" || !event.data.call.id.trim()) return;
       const identity = await deps.inkbox.getIdentity();
       const key = `${identity.id}:${event.data.call.id}`;

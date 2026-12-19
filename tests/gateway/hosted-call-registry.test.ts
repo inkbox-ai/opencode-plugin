@@ -296,3 +296,21 @@ describe("hosted SMS durable guard", () => {
     expect(() => assertHostedToolAllowed("ordinary-session", "inkbox_send_email")).not.toThrow();
   });
 });
+
+it("keeps the source reference for a delayed call without storing the projection", () => {
+  const input = {
+    ...event(),
+    backgroundRef: "ref",
+    hosted_delivery: { conversation: { facts: ["private"] } },
+  };
+  saveHostedCall({
+    identityId: "ident-1",
+    callId: "call-1",
+    eventId: input.id,
+    state: "queued",
+    event: input,
+  });
+  const stored = getHostedCall("ident-1", "call-1")?.event;
+  expect(stored).toHaveProperty("backgroundRef", "ref");
+  expect(JSON.stringify(stored)).not.toContain("private");
+});

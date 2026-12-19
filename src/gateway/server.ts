@@ -92,6 +92,14 @@ export function createWebhookServer(deps: WebhookServerDeps): WebhookServer {
       return send(res, 400, "invalid json");
     }
 
+    if (
+      (parsed?.hosted_delivery as any)?.conversation !== undefined &&
+      (!verified ||
+        provider.name !== "inkbox" ||
+        !deps.config.gateway.localDelivery ||
+        !deps.admitVerified)
+    )
+      return send(res, 403, "Expected verified hosted admission");
     if (typeof parsed.event_type === "string" && parsed.event_type.startsWith("whatsapp.")) {
       const secret = resolveProviderSecret(provider, deps.config, env);
       if (

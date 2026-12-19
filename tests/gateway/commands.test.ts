@@ -153,6 +153,14 @@ describe("/usage", () => {
 });
 
 describe("/resume", () => {
+  it("keeps workspace session names and IDs out of managed deliveries", async () => {
+    const list = vi.fn();
+    const deps = makeDeps({ opencode: { session: { list } } as never });
+    const result = await handleCommand({ ...deps, managedDelivery: true }, "ck", "/resume");
+    expect(result).toContain("resumes automatically");
+    expect(list).not.toHaveBeenCalled();
+  });
+
   it("lists recent sessions numbered by title, falling back to the id", async () => {
     const list = vi.fn(async () => ({
       data: [{ id: "s1", title: "Trip planning" }, { id: "s2" }],

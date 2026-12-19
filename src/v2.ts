@@ -137,6 +137,7 @@ export default Plugin.define({
         });
     });
     const key = (sessionID: string, messageID: string) => `turn/${sessionID}/${messageID}`;
+    const backgrounds = new Map<string, { messageID: string; text: string }>();
     await ctx.rpc.register(InkboxHost, {
       hello: async () => {
         const stateProbe = createStateStore().read().hostProbe;
@@ -149,7 +150,9 @@ export default Plugin.define({
           tools: (await ctx.tool.list()).map((t) => t.id),
         };
       },
-      prepare: async (policy) => {
+      prepare: async ({ background, ...policy }) => {
+        if (Boolean(background) !== Boolean(policy.requiresBackground))
+          throw new Error("Incomplete conversation context.");
         const session = await ctx.session.get({ sessionID: policy.sessionID });
         if (session.location.directory !== ctx.location.directory)
           throw new Error("OpenCode session moved to another directory.");
@@ -162,7 +165,14 @@ export default Plugin.define({
             sessionID: policy.sessionID,
             metadata: { ...session.metadata, inkboxHost: 1 },
           });
-        return { ready: true as const };
+        // One active message per session. A tool loop can make several
+        // model requests, each with a freshly assembled system prompt.
+        backgrounds.delete(policy.sessionID);
+        if (background) {
+          backgrounds.set(policy.sessionID, { messageID: policy.messageID, text: background });
+          if (backgrounds.size > 256) backgrounds.delete(backgrounds.keys().next().value!);
+        }
+        return { ready: true as const, backgroundReady: Boolean(background) };
       },
     });
     await ctx.session.hook("prompt", async (event) => {
@@ -204,6 +214,13 @@ export default Plugin.define({
     await ctx.session.hook("context", async (event) => {
       const policy = await policyFor(event.sessionID);
       if (!policy) return;
+      if (policy.requiresBackground) {
+        const background = backgrounds.get(policy.sessionID);
+        if (background?.messageID !== policy.messageID)
+          throw new Error("Conversation context unavailable.");
+        if (!event.system.some((part) => part.type === "text" && part.text === background.text))
+          event.system.push({ type: "text", text: background.text });
+      }
       if (policy.system) event.system.push({ type: "text", text: policy.system });
       if (policy.tools)
         for (const name of Object.keys(event.tools))

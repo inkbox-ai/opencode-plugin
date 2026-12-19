@@ -8,6 +8,7 @@ export const TurnPolicy = z.object({
   sessionID: z.string(),
   messageID: z.string(),
   system: z.string().optional(),
+  requiresBackground: z.boolean().optional(),
   tools: z.record(z.string(), z.boolean()).optional(),
 });
 export type TurnPolicy = z.infer<typeof TurnPolicy>;
@@ -27,7 +28,10 @@ export const InkboxHost = Rpc.define({
         tools: z.array(z.string()),
       }),
     },
-    prepare: { input: TurnPolicy, output: z.object({ ready: z.literal(true) }) },
+    prepare: {
+      input: TurnPolicy.extend({ background: z.string().optional() }),
+      output: z.object({ ready: z.literal(true), backgroundReady: z.boolean().optional() }),
+    },
   },
 });
 

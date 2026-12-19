@@ -41,6 +41,7 @@ export interface SenderAgentIdentity {
 
 // A verified, parsed inbound message ready for session dispatch.
 export interface InboundMessage {
+  backgroundRef?: string;
   channel: Channel;
   slack?: SlackRoute;
   whatsappSource?: {
@@ -182,7 +183,12 @@ export interface SessionManager {
   permissionActivity?(target: ReplyTarget, waiting: boolean): void;
   authorizeReply?(target: ReplyTarget): Promise<void>;
   stopSlack?(route: SlackRoute, chatKey?: string): Promise<void>;
-  acceptCompanion?(turn: CompanionTurn, text: string, target?: ReplyTarget): Promise<void>;
+  acceptCompanion?(
+    turn: CompanionTurn,
+    text: string,
+    target?: ReplyTarget,
+    backgroundRef?: string,
+  ): Promise<void>;
   ownsCompanionDelivery?(channel: Channel, messageId?: string, conversationId?: string): boolean;
   // Enqueue a normal turn for this message's chatKey (interrupts an
   // in-flight normal turn per the interrupt semantics).
@@ -211,13 +217,19 @@ export interface SessionManager {
       phase: "initial" | "correction";
       expectedTarget: string;
     },
+    backgroundRef?: string,
   ): Promise<{ output?: string; attempt?: HostedSmsAttempt }>;
   hostedCaptureState?(
     identityId: string,
     callId: string,
     phase: "initial" | "correction",
   ): "pending" | "completed" | undefined;
-  runA2A(chatKey: string, framedText: string, context: ActiveA2ATurn): Promise<string | undefined>;
+  runA2A(
+    chatKey: string,
+    framedText: string,
+    context: ActiveA2ATurn,
+    backgroundRef?: string,
+  ): Promise<string | undefined>;
   summarizeA2AProgress?(chatKey: string, taskId: string, previousUpdate: string): Promise<string>;
   abortA2A(chatKey: string, taskId: string): Promise<boolean>;
   // Control-command support.
@@ -242,6 +254,7 @@ export interface SessionManager {
 // Raw verified webhook: the provider that authenticated it plus the parsed
 // body. Routing keys off the verified source, never the body's claims.
 export interface VerifiedEvent {
+  backgroundRef?: string;
   provider: string;
   verified: boolean;
   eventType?: string;
