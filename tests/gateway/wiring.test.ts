@@ -1721,7 +1721,10 @@ it("binds verified conversation context to one native submission and keeps it ou
       },
     },
   };
+  const store = createStateStore(dir);
+  store.setSession("chat", "legacy-session");
   const refreshed = structuredClone(body);
+  refreshed.hosted_delivery.conversation.scope_revision = "refreshed";
   refreshed.hosted_delivery.conversation.facts = ["fresh-turn-fact"];
   const refreshHostedConversation = vi.fn(async () => refreshed);
   Object.assign(identity, { refreshHostedConversation });
@@ -1741,6 +1744,10 @@ it("binds verified conversation context to one native submission and keeps it ou
   const prompt = opencode.session.promptAsync.mock.calls[0]?.[0].body;
   if (!prompt) throw new Error("Missing prompt.");
   expect(refreshHostedConversation).toHaveBeenCalledWith({ activationId: "active", eventId: id });
+  const { preparePersistentConversation } = await import(sdk);
+  const binding = preparePersistentConversation(refreshed, "agent", "active");
+  expect(store.read().sessionScopes?.chat).toBe(binding.session_key);
+  expect(store.getSession("chat")).not.toBe("legacy-session");
   expect(prompt.background).toContain("fresh-turn-fact");
   expect(prompt.background).not.toContain("one-turn-fact");
   expect(JSON.stringify(prompt.parts)).not.toContain("-turn-fact");

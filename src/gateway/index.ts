@@ -239,6 +239,7 @@ export async function startGateway(opts: StartGatewayOptions): Promise<GatewayHa
           sessions,
           logger,
           directory: opts.directory,
+          managedDelivery: g.localDelivery && Boolean(process.env.INKBOX_HOSTED_ACTIVATION_ID),
           health: () => health(opts, transport.publicUrl),
         },
         chatKey,
@@ -831,6 +832,8 @@ export async function startGateway(opts: StartGatewayOptions): Promise<GatewayHa
                     },
                 logger,
                 directory: opts.directory,
+                managedDelivery:
+                  g.localDelivery && Boolean(process.env.INKBOX_HOSTED_ACTIVATION_ID),
                 health: () => health(opts, transport.publicUrl),
               },
               msg.chatKey,

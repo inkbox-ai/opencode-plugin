@@ -184,7 +184,7 @@ conversationTest(
         inkbox: { getIdentity: async () => identity },
       };
       const refresh = () => refreshBackground(deps as any, { a2aContext: task });
-      assert.match((await refresh()) ?? "", /temporary/);
+      assert.match((await refresh())?.context ?? "", /temporary/);
       assert.deepEqual(identity.refreshHostedConversation.mock.calls[0], [
         {
           activationId: "active",

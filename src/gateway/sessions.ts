@@ -396,7 +396,11 @@ export function createSessionManager(
     return dir === undefined || dir === deps.directory;
   }
 
-  async function ensureSession(chatKey: string, turn: DurableTurn): Promise<string> {
+  async function ensureSession(
+    chatKey: string,
+    turn: DurableTurn,
+    scope?: string,
+  ): Promise<string> {
     const generation = generations.get(chatKey) ?? 0;
     const check = () => {
       if (
@@ -407,7 +411,10 @@ export function createSessionManager(
         throw new HostedCaptureDeferredError();
     };
     const snapshot = deps.state.read();
-    const existing = snapshot.sessions[chatKey];
+    // Keep queue ownership, resets and approvals on the existing route. Never
+    // reopen a transcript across grants or mix enriched and plain deliveries.
+    const existing =
+      snapshot.sessionScopes?.[chatKey] === scope ? snapshot.sessions[chatKey] : undefined;
     if (existing) {
       const usable = await sessionUsable(existing);
       check();
@@ -423,10 +430,11 @@ export function createSessionManager(
               sessionID: existing,
               generation: expectedGeneration,
             },
+            scope,
           )
         )
           return existing;
-        return ensureSession(chatKey, turn);
+        return ensureSession(chatKey, turn, scope);
       }
       if (
         !deps.state.clearSession(
@@ -438,7 +446,7 @@ export function createSessionManager(
           },
         )
       )
-        return ensureSession(chatKey, turn);
+        return ensureSession(chatKey, turn, scope);
     }
     const res = await deps.opencode.session.create({
       body: { title: `inkbox:${chatKey}` },
@@ -448,7 +456,7 @@ export function createSessionManager(
     const id = (res as any)?.data?.id ?? (res as any)?.id;
     if (!id || (res as any)?.error)
       throw new Error("Host session startup failed before submission.");
-    deps.state.setSession(chatKey, id, { turnId: turn.id, ownerId });
+    deps.state.setSession(chatKey, id, { turnId: turn.id, ownerId }, undefined, scope);
     return id;
   }
 
@@ -537,9 +545,13 @@ export function createSessionManager(
     await authorizeRoute(turn);
     activityEvent(turn, "accepted");
     turn = includeContext(turn);
-    const sessionID = turn.sessionID ?? (await ensureSession(turn.chatKey, turn));
     const body = await promptBody(turn);
     if (turn.companion) assertCompanionSize(JSON.stringify(body));
+    const conversation = await refreshBackground(deps, turn);
+    if (conversation && deps.opencode.protocol !== 2)
+      throw new Error("Expected a compatible hosted conversation.");
+    const background = conversation?.context;
+    const sessionID = await ensureSession(turn.chatKey, turn, conversation?.session_key);
     // Native counters are process-local, so wall time alone is insufficient
     // when the preceding assistant and this submission share a millisecond.
     const precedingMessageID =
@@ -556,9 +568,6 @@ export function createSessionManager(
     if (closing) throw new HostedCaptureDeferredError();
     assertCompanionLocallyAllowed(turn);
     await authorizeRoute(turn);
-    const background = await refreshBackground(deps, turn);
-    if (background !== undefined && deps.opencode.protocol !== 2)
-      throw new Error("Expected a compatible hosted conversation.");
     if (closing) throw new HostedCaptureDeferredError();
     if (!deps.state.claimTurn(turn.id, ownerId, LEASE_MS))
       throw new Error("Durable turn lease was lost.");

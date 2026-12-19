@@ -13,7 +13,7 @@ export class BackgroundUnavailable extends Error {
 export async function refreshBackground(
   deps: Pick<SessionManagerDeps, "config" | "inkbox">,
   turn: Pick<DurableTurn, "backgroundRef" | "a2aContext">,
-): Promise<string | undefined> {
+) {
   const { backgroundRef: reference, a2aContext: task } = turn;
   const { localDelivery, contactMemories } = deps.config.gateway;
   if (!reference && !(localDelivery && task && process.env.INKBOX_HOSTED_ACTIVATION_ID)) return;
@@ -26,7 +26,7 @@ export async function refreshBackground(
       reference,
       task,
     });
-    if (event) return (await persistentConversation(event, identity.id, contactMemories)).context;
+    if (event) return await persistentConversation(event, identity.id, contactMemories);
   } catch (error) {
     const kind = (error as { kind?: unknown } | null)?.kind;
     throw new BackgroundUnavailable(
