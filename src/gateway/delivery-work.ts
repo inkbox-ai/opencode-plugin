@@ -20,10 +20,14 @@ type Receipt = {
 };
 export type DeliveryState = "absent" | "pending" | "completed" | "failed" | "uncertain";
 /** A classified failure carries its code; every other outcome stays a plain state. */
-export type DeliveryOutcome = DeliveryState | { state: "failed"; code: ModelFailureCode };
+export type DeliveryOutcome =
+  | DeliveryState
+  | { state: "failed"; code: NonNullable<DurableTurn["failureCode"]> };
 
-const failure = (code: ModelFailureCode | undefined): DeliveryOutcome =>
-  code && MODEL_FAILURE_CODES.includes(code) ? { state: "failed", code } : "failed";
+const failure = (code: DurableTurn["failureCode"]): DeliveryOutcome =>
+  code && (code === "native_dispatch_failed" || MODEL_FAILURE_CODES.includes(code))
+    ? { state: "failed", code }
+    : "failed";
 
 export class DeliveryWork {
   private readonly epoch = randomUUID();

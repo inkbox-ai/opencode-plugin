@@ -29,7 +29,7 @@ import {
   whatsappDestination,
 } from "../whatsapp-groups.js";
 import { explicitWhatsAppReplyState, hasExplicitWhatsAppReply } from "../whatsapp-native.js";
-import { refreshBackground } from "./background.js";
+import { BackgroundUnavailable, refreshBackground } from "./background.js";
 import {
   assertCompanionSize,
   COMPANION_MAX_BYTES,
@@ -567,6 +567,9 @@ export function createSessionManager(
       ["queued"],
       {
         state: "submitting",
+        retryCount: undefined,
+        retryAt: undefined,
+        refreshDeadline: undefined,
         sessionID,
         // Native history ordering follows the prompt ID, not queue admission.
         messageID:
@@ -1385,11 +1388,20 @@ export function createSessionManager(
         ["hydrating", "queued", "completed", "submitted"].includes(latest.state)
       ) {
         const retryCount = (latest.retryCount ?? 0) + 1;
-        if ((retryCount > 5 || failureCode) && !retryableRead(err)) {
+        // A task can be discovered before handoff. Neither a legacy 404 nor
+        // an unverifiable response authorizes plain execution or a task failure.
+        const background = err instanceof BackgroundUnavailable && latest.state === "queued";
+        const refreshDeadline = latest.refreshDeadline ?? Date.now() + 60 * 60_000;
+        const exhausted = background
+          ? err.kind === "revoked" ||
+            (!latest.a2aContext && (err.kind === "invalid" || Date.now() >= refreshDeadline))
+          : (retryCount > 5 || failureCode) && !retryableRead(err);
+        if (exhausted) {
           deps.state.updateTurn(id, {
             retryCount,
             retryAt: undefined,
-            state: latest.companion && !failureCode ? "paused" : "failed",
+            state: latest.companion && !failureCode && !background ? "paused" : "failed",
+            ...(background ? { failureCode: "native_dispatch_failed" as const } : {}),
             ...(failureCode ? { failureCode } : {}),
             // These persisted states precede the submission checkpoint. Keep
             // the failed receipt without blocking new, independently valid work.
@@ -1402,7 +1414,12 @@ export function createSessionManager(
           return;
         }
         const retryAt = Date.now() + Math.min(60_000, POLL_MS * 2 ** Math.min(retryCount - 1, 8));
-        deps.state.updateTurn(id, { retryCount, retryAt, error: String(err) });
+        deps.state.updateTurn(id, {
+          retryCount,
+          retryAt,
+          error: String(err),
+          ...(background && !latest.a2aContext ? { refreshDeadline } : {}),
+        });
         const timer = setTimeout(() => {
           const pending = deps.state.getTurn(id);
           if (!closing && pending) enqueue(pending);
@@ -2168,6 +2185,7 @@ export function createSessionManager(
         .filter(
           (candidate) =>
             !candidate.replyTarget?.whatsappSource &&
+            !(candidate.backgroundRef && candidate.state === "queued") &&
             !(
               msg.slack ||
               msg.whatsappSource ||
@@ -2197,7 +2215,9 @@ export function createSessionManager(
           .abort({ path: { id: sessionID }, query: { directory: deps.directory } })
           .catch(() => {});
       }
-      if (msg.slack || msg.imessageSource || msg.whatsappSource) {
+      // The durable turn now owns the delivery. Keeping the routing promise
+      // open would turn a known refresh failure into an uncertain receipt.
+      if (msg.backgroundRef || msg.slack || msg.imessageSource || msg.whatsappSource) {
         enqueue(turn);
         return;
       }

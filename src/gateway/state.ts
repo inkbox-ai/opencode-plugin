@@ -43,6 +43,7 @@ export interface DurableTurn {
   companionPolicyReady?: boolean;
   retryAt?: number;
   retryCount?: number;
+  refreshDeadline?: number;
   wake?: boolean;
   controlHandled?: boolean;
   companion?: CompanionTurn;
@@ -62,7 +63,7 @@ export interface DurableTurn {
   output?: string;
   deliveryMessageId?: string;
   error?: string;
-  failureCode?: ModelFailureCode;
+  failureCode?: ModelFailureCode | "native_dispatch_failed";
   ownerId?: string;
   leaseUntil?: number;
   createdAt: number;
