@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Inkbox, InkboxAPIError, InkboxConnectionError, MODEL_REFUSAL_REPLIES } from "@inkbox/sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { requestA2AProgressDrain, waitForA2AProgressDrain } from "../../src/a2a-progress.js";
 import type { ResolvedConfig } from "../../src/config.js";
 import { defaultGatewayConfig } from "../../src/config.js";
 import { createA2AHandler } from "../../src/gateway/a2a.js";
@@ -5176,7 +5177,132 @@ describe("hosted context recovery", () => {
     });
   }
 
-  it.for(["available", "webhook", "timeout", "revoked", "superseded", "restart"])(
+  it.for(["superseded", "terminal", "finalized", "submitted", "submitting", "legacy"])(
+    "reconciles hosted work after a crash (%s)",
+    async (scenario, t) => {
+      if (!(await load())) return t.skip();
+      vi.stubEnv("INKBOX_HOSTED_ACTIVATION_ID", "active");
+      const d = makeManager();
+      d.config.gateway.localDelivery = true;
+      d.config.gateway.a2aProgressIntervalSeconds = 0;
+      const old = Date.now() - 7_200_000;
+      const data = { task_id: "task", context_id: "context", message_id: "message" };
+      const context = {
+        taskId: "task",
+        contextId: "context",
+        messageId: "message",
+        replyIntentCommitted: false,
+      };
+      const resumed = scenario === "submitted" || scenario === "submitting";
+      d.state.update({
+        a2aTasks: {
+          "task:message": {
+            ...context,
+            data,
+            createdAt: old,
+            updatedAt: old,
+            state: scenario === "finalized" ? "finalized" : "running",
+          },
+        },
+        a2aProgress: {
+          task: {
+            taskId: "task",
+            contextId: "context",
+            active: true,
+            acknowledgementDelivered: resumed,
+            startedAt: old,
+            nextDueAt: old,
+          },
+        },
+      });
+      const turn: DurableTurn = {
+        id: "old",
+        messageID: "old",
+        text: "Hello",
+        chatKey: "a2a:identity-1:context",
+        sessionID: "session",
+        a2aContext: context,
+        kind: "capture",
+        deliver: false,
+        state: scenario === "submitted" || scenario === "submitting" ? scenario : "queued",
+        createdAt: old,
+        updatedAt: old,
+        refreshDeadline: old + 3_600_000,
+      };
+      d.state.saveTurn(turn);
+      d.messages.set("session", [{ info: { id: "old", role: "user" }, parts: [] }]);
+      d.statuses.session = { type: "busy" };
+      const a2aReply = vi.fn();
+      const refreshHostedConversation = vi.fn(async () => ({
+        id: "event",
+        event_type: "a2a.task.created",
+        data,
+        hosted_delivery: {
+          version: 1,
+          activation_id: "active",
+          event_id: "event",
+          starts_agent: true,
+        },
+      }));
+      Object.assign(d.identity, {
+        a2aReply,
+        refreshHostedConversation,
+        a2aTask: async () => ({
+          id: "task",
+          contextId: "context",
+          state: scenario === "terminal" ? "completed" : "working",
+          messages: [{ role: "caller", messageId: scenario === "superseded" ? "new" : "message" }],
+        }),
+        async *iterA2ATasks() {},
+      });
+      const handler = createA2AHandler({
+        inkbox: d.inkbox as never,
+        sessions: d.mgr,
+        state: d.state,
+        logger: d.logger,
+        config: d.config,
+      });
+      try {
+        if (!resumed && scenario !== "legacy") {
+          d.state.saveTurn({ ...turn, id: "other", a2aContext: { ...context, messageId: "new" } });
+          d.state.saveTurn({ ...turn, id: "child", state: "submitted" });
+        }
+        await handler.catchUp();
+        if (scenario === "legacy") {
+          await vi.waitFor(() => expect(d.opencode.session.promptAsync).toHaveBeenCalledOnce());
+          expect(refreshHostedConversation).toHaveBeenCalledOnce();
+          return;
+        }
+        if (resumed) {
+          const token = requestA2AProgressDrain("task");
+          await waitForA2AProgressDrain("task", token, 1000);
+        } else {
+          expect(d.state.getTurn("old")?.state).toBe("interrupted");
+          expect(d.state.getTurn("other")?.state).toBe("queued");
+          expect(d.state.getTurn("child")?.state).toBe("submitted");
+          expect((d.state.read().a2aTasks as any)["task:message"].state).toBe("finalized");
+        }
+        expect(a2aReply).not.toHaveBeenCalled();
+        expect(refreshHostedConversation).not.toHaveBeenCalled();
+      } finally {
+        await handler.close();
+        await d.mgr.close();
+      }
+    },
+  );
+
+  const handoffScenarios = [
+    "available",
+    "webhook",
+    "timeout",
+    "revoked",
+    "superseded",
+    "restart",
+    "unassigned",
+    "limit",
+    "exhausted",
+  ];
+  it.for(handoffScenarios)(
     "requires positive hosted task handoff before acknowledgement (%s)",
     async (scenario, t) => {
       if (!(await load())) return t.skip();
@@ -5193,6 +5319,9 @@ describe("hosted context recovery", () => {
       });
       const a2aReply = vi.fn(async (_taskId: string, _reply: { intent: string }) => task());
       if (scenario === "restart") a2aReply.mockRejectedValueOnce(new Error("unavailable"));
+      if (scenario === "limit")
+        a2aReply.mockRejectedValue({ statusCode: 409, detail: "A2A task message limit reached" });
+      if (scenario === "exhausted") a2aReply.mockRejectedValue({ statusCode: 503 });
       const refreshHostedConversation = vi.fn(async () => ({
         id: "event",
         event_type: "a2a.task.created",
@@ -5226,7 +5355,7 @@ describe("hosted context recovery", () => {
       let handler = open();
       const entry = () => (d.state.read().a2aTasks as any)["task:message"];
       try {
-        if (scenario === "webhook") {
+        if (!["unassigned", "available"].includes(scenario)) {
           const event = {
             provider: "inkbox",
             verified: true,
@@ -5234,6 +5363,12 @@ describe("hosted context recovery", () => {
             headers: {},
             body: {
               id: "event",
+              hosted_delivery: {
+                version: 1,
+                activation_id: "active",
+                event_id: "event",
+                starts_agent: true,
+              },
               data: { task_id: "task", context_id: "context", message_id: latest },
             },
           };
@@ -5248,10 +5383,16 @@ describe("hosted context recovery", () => {
           expect(a2aReply).not.toHaveBeenCalled();
           expect(d.opencode.session.promptAsync).not.toHaveBeenCalled();
           const deadline = d.state.listTurns()[0].refreshDeadline!;
-          expect(deadline).toBe(entry().createdAt + 3_600_000);
+          expect(deadline).toBeGreaterThanOrEqual(entry().createdAt + 3_600_000);
           if (scenario === "superseded") latest = "new";
           if (!available) vi.setSystemTime(deadline);
           await vi.advanceTimersByTimeAsync(250);
+        }
+        if (scenario === "exhausted") {
+          for (const attempt of [1, 2]) {
+            await vi.waitFor(() => expect(a2aReply).toHaveBeenCalledTimes(attempt));
+            await vi.advanceTimersByTimeAsync(5000 * attempt);
+          }
         }
         if (scenario === "restart") {
           await vi.waitFor(() => expect(a2aReply).toHaveBeenCalledOnce());
@@ -5279,10 +5420,38 @@ describe("hosted context recovery", () => {
           expect(d.opencode.session.promptAsync).not.toHaveBeenCalled();
           expect(refreshHostedConversation).toHaveBeenCalledOnce();
           expect(d.state.listTurns()).toHaveLength(1);
-          expect(d.state.listTurns()[0]).toMatchObject({ state: "failed", executionFenced: true });
-          if (scenario === "superseded") expect(a2aReply).not.toHaveBeenCalled();
+          expect(d.state.listTurns()[0]).toMatchObject({
+            state: scenario === "unassigned" ? "interrupted" : "failed",
+            executionFenced: true,
+          });
+          if (scenario === "limit") expect(entry().handoffReview).toBe("message_limit");
+          if (scenario === "exhausted") expect(entry().handoffReview).toBe("exhausted");
+          if (scenario === "unassigned") {
+            expect(entry().handoffReview).toBe("unassigned");
+            expect(a2aReply).not.toHaveBeenCalled();
+            await handler.handle({
+              provider: "inkbox",
+              verified: true,
+              eventType: "a2a.task.created",
+              headers: {},
+              body: {
+                id: "event",
+                hosted_delivery: {
+                  version: 1,
+                  activation_id: "active",
+                  event_id: "event",
+                  starts_agent: true,
+                },
+                data: { task_id: "task", context_id: "context", message_id: latest },
+              },
+            });
+            await vi.waitFor(() => expect(d.opencode.session.promptAsync).toHaveBeenCalledOnce());
+            expect(entry().handoffReview).toBeUndefined();
+          } else if (scenario === "superseded") expect(a2aReply).not.toHaveBeenCalled();
           else {
-            expect(a2aReply).toHaveBeenCalledTimes(scenario === "restart" ? 2 : 1);
+            expect(a2aReply).toHaveBeenCalledTimes(
+              scenario === "restart" ? 2 : scenario === "exhausted" ? 3 : 1,
+            );
             expect(a2aReply).toHaveBeenLastCalledWith(
               "task",
               expect.objectContaining({

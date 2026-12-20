@@ -229,7 +229,7 @@ export interface SessionManager {
     framedText: string,
     context: ActiveA2ATurn,
     backgroundRef?: string,
-    handoff?: { deadline: number; ready(): Promise<void> },
+    handoff?: { ready(): Promise<void>; resume(): void },
   ): Promise<string | undefined>;
   summarizeA2AProgress?(chatKey: string, taskId: string, previousUpdate: string): Promise<string>;
   abortA2A(chatKey: string, taskId: string): Promise<boolean>;

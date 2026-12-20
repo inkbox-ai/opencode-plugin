@@ -129,7 +129,10 @@ export interface StateStore {
   updateSlackSend(key: string, update: (entry: unknown) => unknown): void;
   updateWhatsAppSend(key: string, update: (entry: unknown) => unknown): void;
   updateIMessageSend(key: string, update: (entry: unknown) => unknown): void;
-  updateA2ATask(key: string, update: (entry: unknown) => unknown): void;
+  updateA2ATask(
+    key: string,
+    update: (entry: unknown, turns: GatewayState["turns"]) => unknown,
+  ): void;
   setSession(
     chatKey: string,
     sessionID: string,
@@ -306,7 +309,7 @@ export function createStateStore(dir: string = gatewayHome()): StateStore {
           state.a2aTasks && typeof state.a2aTasks === "object"
             ? (state.a2aTasks as Record<string, unknown>)
             : {};
-        const entry = update(tasks[key]);
+        const entry = update(tasks[key], state.turns);
         if (entry === undefined) return [state, undefined];
         return [{ ...state, a2aTasks: { ...tasks, [key]: entry } }, undefined];
       });

@@ -64,7 +64,10 @@ interface RegistryEntry {
   state: "queued" | "running" | "finalized";
   data: A2AEventData;
   replyIntentFenced?: boolean;
+  assignedActivation?: string;
   handoffFailed?: boolean;
+  handoffAttempts?: number;
+  handoffReview?: "message_limit" | "quota" | "refused" | "exhausted" | "unassigned";
   generation?: number;
   createdAt: number;
   updatedAt: number;
@@ -140,6 +143,7 @@ function persist(
   key: string,
   data: A2AEventData,
   status: RegistryEntry["state"],
+  assignedActivation?: string,
 ): void {
   const current = registry(state);
   const now = Date.now();
@@ -151,18 +155,78 @@ function persist(
     a2aTasks: {
       ...current,
       [key]: {
+        ...current[key],
+        ...(assignedActivation ? { assignedActivation } : {}),
+        ...(assignedActivation && current[key]?.handoffReview === "unassigned"
+          ? { handoffReview: undefined, handoffFailed: undefined, handoffAttempts: undefined }
+          : {}),
         taskId: data.task_id,
         contextId: data.context_id,
         messageId: data.message_id ?? "",
         state: status,
         data,
-        replyIntentFenced: current[key]?.replyIntentFenced,
-        handoffFailed: current[key]?.handoffFailed,
         generation,
         createdAt: current[key]?.createdAt ?? now,
         updatedAt: now,
       },
     },
+  });
+}
+
+// Store only a fixed diagnostic, never the response body or transport error.
+function handoffRefusal(error: unknown) {
+  const api = error as { statusCode?: number; detail?: { error?: string } | string } | null;
+  const status = api?.statusCode;
+  const code = typeof api?.detail === "object" ? api.detail?.error : api?.detail;
+  if (code === "a2a_message_limit_reached" || code === "A2A task message limit reached")
+    return "message_limit";
+  if (code === "a2a_outbound_quota_exceeded" || code === "a2a_support_quota_exceeded")
+    return "quota";
+  if (status && status >= 400 && status < 500 && ![408, 425, 429].includes(status))
+    return "refused";
+  return undefined;
+}
+
+// Retire just this caller's unsubmitted work in the same state transaction.
+// Submitted turns may still have a live child and must keep their own fences.
+function retire(state: StateStore, key: string, review?: RegistryEntry["handoffReview"]) {
+  state.updateA2ATask(key, (value, turns) => {
+    const entry = value as RegistryEntry | undefined;
+    if (!entry) return;
+    const now = Date.now();
+    for (const turn of Object.values(turns)) {
+      const context = turn.a2aContext;
+      // A later verified delivery may claim a discovery that never got context.
+      const unassigned =
+        review === "unassigned" &&
+        turn.state === "failed" &&
+        turn.failureCode === "native_dispatch_failed" &&
+        turn.executionFenced;
+      if (
+        (!unassigned && turn.state !== "queued") ||
+        turn.uncertainStage ||
+        !context ||
+        context.taskId !== entry.taskId ||
+        context.contextId !== entry.contextId ||
+        context.messageId !== entry.messageId
+      )
+        continue;
+      turns[turn.id] = {
+        ...turn,
+        state: "interrupted",
+        executionFenced: true,
+        retryAt: undefined,
+        leaseUntil: undefined,
+        ownerId: undefined,
+        updatedAt: now,
+      };
+    }
+    return {
+      ...entry,
+      state: "finalized",
+      handoffReview: review ?? entry.handoffReview,
+      updatedAt: now,
+    };
   });
 }
 
@@ -745,15 +809,41 @@ export function createA2AHandler(deps: {
     );
   }
 
+  function markAssigned(key: string) {
+    const activation = process.env.INKBOX_HOSTED_ACTIVATION_ID;
+    if (!activation || registry(deps.state)[key]?.assignedActivation === activation) return;
+    deps.state.updateA2ATask(key, (value) => ({
+      ...(value as RegistryEntry),
+      assignedActivation: activation,
+    }));
+  }
+
   async function finishHandoffFailure(key: string, data: A2AEventData): Promise<void> {
-    const current = registry(deps.state);
-    const entry = current[key];
-    if (!entry || entry.replyIntentFenced || entry.state === "finalized") return;
-    deps.state.update({ a2aTasks: { ...current, [key]: { ...entry, handoffFailed: true } } });
     const taskId = data.task_id;
-    // Never replay native work for this message. If the reply response is lost,
-    // a fresh task read and the server's caller guard make the retry safe.
-    for (let attempt = 0; !closing && !settlingTasks.has(taskId); attempt++) {
+    const entry = registry(deps.state)[key];
+    if (!entry || entry.replyIntentFenced || entry.state === "finalized") return;
+    const finish = async (review?: RegistryEntry["handoffReview"]) => {
+      retire(deps.state, key, review);
+      if (review) deps.logger.warn("a2a.handoff_review", { taskId, reason: review });
+      if (latestTaskEntry(deps.state, taskId)?.messageId === data.message_id)
+        await settleProgress(taskId);
+    };
+    // A task-list hit, even with an unchanged caller, is not a delivery.
+    if (
+      !entry.assignedActivation ||
+      entry.assignedActivation !== process.env.INKBOX_HOSTED_ACTIVATION_ID
+    )
+      return finish("unassigned");
+    // Reserve attempts durably before I/O so repeated restarts cannot reset the budget.
+    let attempts = entry.handoffAttempts ?? 0;
+    while (!closing && !settlingTasks.has(taskId)) {
+      if (attempts >= FAIL_REPLY_ATTEMPTS) return finish("exhausted");
+      attempts++;
+      deps.state.updateA2ATask(key, (value) => ({
+        ...(value as RegistryEntry),
+        handoffFailed: true,
+        handoffAttempts: attempts,
+      }));
       try {
         const id = await identity();
         const task = await id.a2aTask(taskId);
@@ -770,13 +860,12 @@ export function createA2AHandler(deps: {
             text: "The worker could not obtain the task context before dispatch.",
           });
         }
-        persist(deps.state, key, data, "finalized");
-        if (latestTaskEntry(deps.state, taskId)?.messageId === data.message_id)
-          await settleProgress(taskId);
-        return;
-      } catch {
+        return finish();
+      } catch (error) {
+        const refusal = handoffRefusal(error);
+        if (refusal || attempts >= FAIL_REPLY_ATTEMPTS) return finish(refusal ?? "exhausted");
         deps.logger.warn("a2a.handoff_failure_pending", { taskId });
-        await waitForRetry(taskId, Math.min(60_000, RETRY_MS * 2 ** Math.min(attempt, 4)));
+        await waitForRetry(taskId, RETRY_MS * 2 ** (attempts - 1));
       }
     }
   }
@@ -848,11 +937,15 @@ export function createA2AHandler(deps: {
         const prompt = `${marker}\n${INBOUND_TASK_DIRECTIVE}\n${body}`.trim();
         if (hosted) {
           reply = await deps.sessions.runA2A(chatKey, prompt, context, data.backgroundRef, {
-            deadline: registry(deps.state)[key].createdAt + 60 * 60_000,
+            resume() {
+              if (progressRegistry(deps.state)[taskId]?.acknowledgementDelivered)
+                ensureProgressSupervisor(taskId);
+            },
             async ready() {
               if (closing || settlingTasks.has(taskId))
                 throw new BackgroundUnavailable("transient");
               try {
+                markAssigned(key);
                 if (!(await ensureAcknowledgement(data)))
                   throw new BackgroundUnavailable("transient");
                 ensureProgressSupervisor(taskId);
@@ -1077,15 +1170,26 @@ export function createA2AHandler(deps: {
           }
           canceledTasks.delete(data.task_id);
         }
+        const delivery = event.body.hosted_delivery as Record<string, unknown> | undefined;
+        const assigned =
+          event.verified &&
+          deps.config?.gateway.localDelivery &&
+          delivery?.version === 1 &&
+          delivery.starts_agent === true &&
+          delivery.activation_id === process.env.INKBOX_HOSTED_ACTIVATION_ID &&
+          delivery.event_id === event.body.id &&
+          event.body.id
+            ? process.env.INKBOX_HOSTED_ACTIVATION_ID
+            : undefined;
         const existing = registry(deps.state)[key];
-        if (existing) {
+        if (existing && !(assigned && existing.handoffReview === "unassigned")) {
           if (existing.state !== "finalized" && !existing.replyIntentFenced) {
-            persist(deps.state, key, normalized, existing.state);
+            persist(deps.state, key, normalized, existing.state, assigned);
             admission = { key, data: normalized, existing: true };
           }
           return;
         }
-        persist(deps.state, key, normalized, "queued");
+        persist(deps.state, key, normalized, "queued", assigned);
         ensureProgressRecord(normalized);
         admission = { key, data: normalized, existing: false };
       });
@@ -1109,9 +1213,22 @@ export function createA2AHandler(deps: {
       const persistedEntries = Object.entries(registry(deps.state)).sort(
         ([, left], [, right]) => right.updatedAt - left.updatedAt,
       );
+      // Repair entries finalized by older gateways before their queued turn was closed.
+      const queued = new Set(
+        deps.state
+          .listTurns()
+          .flatMap((turn) =>
+            turn.state === "queued" && turn.a2aContext
+              ? [`${turn.a2aContext.taskId}:${turn.a2aContext.messageId}`]
+              : [],
+          ),
+      );
       const resumedTaskIds = new Set<string>();
       for (const [key, entry] of persistedEntries) {
-        if (entry.state === "finalized") continue;
+        if (entry.state === "finalized") {
+          if (queued.has(key)) retire(deps.state, key);
+          continue;
+        }
         if (!entry.replyIntentFenced && failedHandoff(key, entry.data)) {
           start(key, entry.data);
           continue;
@@ -1119,12 +1236,12 @@ export function createA2AHandler(deps: {
         try {
           const task = await id.a2aTask(entry.taskId);
           if (TURN_STOPPED.has(normalizedState(task.state))) {
-            persist(deps.state, key, entry.data, "finalized");
+            retire(deps.state, key);
             await settleProgress(entry.taskId);
           } else {
             const normalized = authoritativeA2AData(task, entry.data);
             if (!normalized) {
-              persist(deps.state, key, entry.data, "finalized");
+              retire(deps.state, key);
               continue;
             }
             if (entry.replyIntentFenced) {
@@ -1134,7 +1251,7 @@ export function createA2AHandler(deps: {
               continue;
             }
             if (resumedTaskIds.has(entry.taskId)) {
-              persist(deps.state, key, entry.data, "finalized");
+              retire(deps.state, key);
               continue;
             }
             resumedTaskIds.add(entry.taskId);

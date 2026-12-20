@@ -548,7 +548,8 @@ export function createSessionManager(
     turn = includeContext(turn);
     const body = await promptBody(turn);
     if (turn.companion) assertCompanionSize(JSON.stringify(body));
-    const deadline = turn.a2aContext && turn.refreshDeadline;
+    // Legacy turns carried an admission deadline even before the first lookup.
+    const deadline = turn.a2aContext && turn.retryCount && turn.refreshDeadline;
     if (deadline && Date.now() >= deadline) throw new BackgroundUnavailable("transient");
     const conversation = await refreshBackground(deps, turn);
     if (conversation && deps.opencode.protocol !== 2)
@@ -1405,7 +1406,9 @@ export function createSessionManager(
         // A 404 is inconclusive. At the deadline the task owner must recheck
         // authorization before taking any terminal action.
         const background = err instanceof BackgroundUnavailable && latest.state === "queued";
-        const refreshDeadline = latest.refreshDeadline ?? Date.now() + 60 * 60_000;
+        const refreshDeadline =
+          (latest.a2aContext && !latest.retryCount ? undefined : latest.refreshDeadline) ??
+          Date.now() + 60 * 60_000;
         const exhausted = background
           ? err.kind === "revoked" ||
             Date.now() >= refreshDeadline ||
@@ -2353,13 +2356,11 @@ export function createSessionManager(
         makeTurn(chatKey, "capture", text, false, undefined, {
           a2aContext: context,
           backgroundRef,
-          refreshDeadline: handoff?.deadline,
         });
       if (handoff && turn.state === "queued") {
-        // Also cap legacy queued turns, which had no durable deadline.
-        if (existing && !existing.refreshDeadline)
-          deps.state.updateTurn(turn.id, { refreshDeadline: handoff.deadline });
         handoffs.set(turn.id, handoff.ready);
+      } else if (handoff && (turn.state === "submitting" || turn.state === "submitted")) {
+        handoff.resume();
       }
       try {
         return await promiseFor(turn);
