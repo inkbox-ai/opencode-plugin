@@ -33,7 +33,10 @@ export async function persistentConversation(
   // supply the authorized window once. Never discard an item based on its text.
   const bundle = event.hosted_delivery.conversation;
   const window = prepareConversation(bundle);
-  const sources = window.history.map((item: { id: string; revision: string }) => [item.id, item.revision]);
+  const sources = window.history.map((item: { id: string; revision: string }) => [
+    item.id,
+    item.revision,
+  ]);
   const generation = window.truncated ? bundle.trigger_id : sources;
   const session_key = createHash("sha256")
     .update(JSON.stringify([prepared.session_key, generation]))
