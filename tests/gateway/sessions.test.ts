@@ -5345,6 +5345,7 @@ describe("hosted context recovery", () => {
     "unassigned",
     "limit",
     "outage",
+    "denied",
   ];
   it.for(handoffScenarios)(
     "requires positive hosted task handoff before acknowledgement (%s)",
@@ -5373,6 +5374,7 @@ describe("hosted context recovery", () => {
           statusCode: 409,
           detail: "A2A task message limit reached",
         });
+      if (scenario === "denied") a2aReply.mockRejectedValue({ statusCode: 422 });
       if (scenario === "outage")
         for (let i = 0; i < 3; i++) a2aReply.mockRejectedValueOnce({ statusCode: 503 });
       const refreshHostedConversation = vi.fn(async () => ({
@@ -5441,6 +5443,14 @@ describe("hosted context recovery", () => {
           if (!available) vi.setSystemTime(deadline);
           await vi.advanceTimersByTimeAsync(250);
         }
+        if (scenario === "denied") {
+          await vi.waitFor(() => expect(entry().handoffDenial?.reason).toBe("refused"));
+          await handler.close();
+          vi.setSystemTime(entry().handoffDenial.since + 3_600_001);
+          handler = open();
+          await handler.catchUp();
+          await vi.waitFor(() => expect(entry().handoffReview).toBe("refused"));
+        }
         if (scenario === "outage" || scenario === "limit") {
           for (const attempt of scenario === "limit" ? [1] : [1, 2, 3]) {
             await vi.waitFor(() => expect(entry().handoffAttempts).toBe(attempt));
@@ -5508,7 +5518,7 @@ describe("hosted context recovery", () => {
           } else if (scenario === "superseded") expect(a2aReply).not.toHaveBeenCalled();
           else {
             expect(a2aReply).toHaveBeenCalledTimes(
-              scenario === "restart" || scenario === "limit" ? 2 : scenario === "outage" ? 4 : 1,
+              ["restart", "limit", "denied"].includes(scenario) ? 2 : scenario === "outage" ? 4 : 1,
             );
             for (const call of a2aReply.mock.calls) expect(call).toEqual(a2aReply.mock.calls[0]);
             expect(a2aReply).toHaveBeenLastCalledWith(

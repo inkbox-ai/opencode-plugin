@@ -69,6 +69,7 @@ interface RegistryEntry {
   handoffFailed?: boolean;
   handoffAttempts?: number;
   handoffRetryAt?: number;
+  handoffDenial?: { reason: "message_limit" | "refused"; since: number };
   handoffReview?: "message_limit" | "quota" | "refused" | "exhausted" | "unassigned";
   generation?: number;
   createdAt: number;
@@ -860,17 +861,16 @@ export function createA2AHandler(deps: {
     };
     let attempts = entry.handoffAttempts ?? 0;
     let retryAt = entry.handoffRetryAt ?? 0;
+    let denial = entry.handoffDenial;
     while (pending()) {
       const wait = retryAt - Date.now();
       if (wait > 0) {
         await waitForRetry(taskId, Math.min(wait, 2_000_000_000));
         continue;
       }
-      let reading = true;
       try {
         const id = await identity();
         const task = await id.a2aTask(taskId);
-        reading = false;
         if (!pending()) return;
         if (!authoritativeA2AData(task, data)) return finish();
         await requireGuardedReplies();
@@ -886,7 +886,12 @@ export function createA2AHandler(deps: {
         return finish();
       } catch (error) {
         const refusal = handoffRefusal(error);
-        if (reading && refusal === "refused") return finish(refusal);
+        // A single refusal may clear during an upgrade. Escalate only a
+        // sustained denial. Quota and transport errors never spend this budget.
+        if (refusal === "refused" || refusal === "message_limit") {
+          if (denial?.reason !== refusal) denial = { reason: refusal, since: Date.now() };
+          else if (Date.now() - denial.since >= 3_600_000) return finish(refusal);
+        } else denial = undefined;
         const seconds = (error as { retryAfterSeconds?: number } | null)?.retryAfterSeconds;
         const requested =
           typeof seconds === "number" && Number.isFinite(seconds) ? seconds * 1000 : 0;
@@ -898,6 +903,7 @@ export function createA2AHandler(deps: {
           ...(value as RegistryEntry),
           handoffAttempts: attempts,
           handoffRetryAt: retryAt,
+          handoffDenial: denial,
         }));
         deps.logger.warn("a2a.handoff_failure_pending", { taskId, reason: refusal ?? "transient" });
       }
