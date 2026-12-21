@@ -3,6 +3,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Inkbox, InkboxAPIError, InkboxConnectionError, MODEL_REFUSAL_REPLIES } from "@inkbox/sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../../src/a2a-guard.js", async (original) => ({
+  ...(await original<typeof import("../../src/a2a-guard.js")>()),
+  requireGuardedReplies: vi.fn(async () => {}),
+}));
+
 import { requestA2AProgressDrain, waitForA2AProgressDrain } from "../../src/a2a-progress.js";
 import type { ResolvedConfig } from "../../src/config.js";
 import { defaultGatewayConfig } from "../../src/config.js";
@@ -1603,7 +1609,11 @@ describe("capture turns", () => {
     "fails a refused A2A task with the Inkbox reply (%s)",
     async (reason) => {
       expect(await failedA2ATask(refusedError(reason))).toEqual([
-        { intent: "fail", text: MODEL_REFUSAL_REPLIES[reason] },
+        {
+          intent: "fail",
+          expectedCallerMessageId: "message-1",
+          text: MODEL_REFUSAL_REPLIES[reason],
+        },
       ]);
     },
   );
@@ -1614,7 +1624,13 @@ describe("capture turns", () => {
         name: "APIError",
         data: { message: "Rate limit reached for requests", statusCode: 429 },
       }),
-    ).toEqual([{ intent: "fail", text: "The agent run failed before producing a result." }]);
+    ).toEqual([
+      {
+        intent: "fail",
+        expectedCallerMessageId: "message-1",
+        text: "The agent run failed before producing a result.",
+      },
+    ]);
   });
 
   async function failedSmsTurn(error: unknown) {

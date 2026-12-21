@@ -1,5 +1,11 @@
 import { MODEL_REFUSAL_REPLIES } from "@inkbox/sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../../src/a2a-guard.js", async (original) => ({
+  ...(await original<typeof import("../../src/a2a-guard.js")>()),
+  requireGuardedReplies: vi.fn(async () => {}),
+}));
+
 import { promoteAfterSend, recordBeforeSend } from "../../src/a2a-delegations.js";
 import {
   clearA2AProgressDrain,
@@ -111,6 +117,23 @@ describe("createA2AHandler", () => {
     vi.useRealTimers();
   });
 
+  it("refuses A2A admission before acknowledgement on an older SDK", async () => {
+    const { requireGuardedReplies, upgradeMessage } = await import("../../src/a2a-guard.js");
+    vi.mocked(requireGuardedReplies).mockRejectedValueOnce(new Error(upgradeMessage));
+    const a2aReply = vi.fn();
+    const handler = createA2AHandler({
+      inkbox: { getIdentity: async () => ({ a2aTask: vi.fn(), a2aReply }) } as any,
+      sessions: abortableA2ARun() as any,
+      state: createStateStore(
+        `${process.env.TMPDIR ?? "/tmp"}/opencode-a2a-${crypto.randomUUID()}`,
+      ),
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    });
+    await expect(handler.handle(event())).rejects.toThrow(/Upgrade the SDK/);
+    expect(a2aReply).not.toHaveBeenCalled();
+    await handler.close();
+  });
+
   it("uses the exact configured cadence in the immediate acknowledgement", async () => {
     const a2aReply = vi.fn(async () => ({ state: "working" }));
     const state = createStateStore(
@@ -135,6 +158,8 @@ describe("createA2AHandler", () => {
 
     expect(a2aReply).toHaveBeenCalledWith("task-1", {
       intent: "progress",
+      expectedCallerMessageId: "message-1",
+      messageId: expect.stringMatching(/^[a-f0-9]{64}$/),
       text: "Task task-1 received. Work is queued and starting. Expect progress updates about every 1 minute.",
     });
     expect((state.read().a2aProgress as any)["task-1"].acknowledgementDelivered).toBe(true);
@@ -243,6 +268,8 @@ describe("createA2AHandler", () => {
 
     expect(a2aReply).toHaveBeenCalledWith("task-1", {
       intent: "progress",
+      expectedCallerMessageId: "message-1",
+      messageId: expect.stringMatching(/^[a-f0-9]{64}$/),
       text: receipt,
     });
     await handler.close();
@@ -583,6 +610,8 @@ describe("createA2AHandler", () => {
 
     expect(a2aReply).toHaveBeenCalledWith("task-1", {
       intent: "progress",
+      expectedCallerMessageId: "message-1",
+      messageId: expect.stringMatching(/^[a-f0-9]{64}$/),
       text: pending,
     });
     expect(summarizeA2AProgress).not.toHaveBeenCalled();
@@ -1643,6 +1672,7 @@ describe("createA2AHandler", () => {
     await vi.waitFor(() => {
       expect(a2aReply).toHaveBeenCalledWith("task-1", {
         intent: "complete",
+        expectedCallerMessageId: "message-1",
         text: "Completed.",
       });
     });
@@ -1688,6 +1718,7 @@ describe("createA2AHandler", () => {
     );
     expect(a2aReply).toHaveBeenCalledWith("task-1", {
       intent: "fail",
+      expectedCallerMessageId: "message-1",
       text: "The agent run failed before producing a result.",
     });
     expect(JSON.stringify(a2aReply.mock.calls)).not.toContain("secret detail");
@@ -1730,6 +1761,7 @@ describe("createA2AHandler", () => {
     );
     expect(a2aReply).toHaveBeenCalledWith("task-1", {
       intent: "fail",
+      expectedCallerMessageId: "message-1",
       text: MODEL_REFUSAL_REPLIES.spending_limit_reached,
     });
     await handler.close();

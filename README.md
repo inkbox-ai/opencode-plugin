@@ -472,6 +472,8 @@ inbound events. What it does:
   `gateway.a2aProgressIntervalSeconds` or
   `INKBOX_A2A_PROGRESS_INTERVAL_SECONDS`; use `0` to disable periodic updates.
   Progress stays in task history and does not start a separate requester turn.
+  Serving inbound tasks requires an SDK with caller guards and stable progress
+  message IDs. Upgrade the SDK if task admission reports missing support.
 - **Computer events** (`computer.created`, `started`, `stopped`, `paused`,
   `resumed`, `failed`, `deleted`) for the identity's computers, from a webhook
   subscription or a hosted agent trigger, run in one session per computer,

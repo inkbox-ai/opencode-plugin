@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { ActiveA2ATurn } from "../a2a-context.js";
 import { findDelegationByTask } from "../a2a-delegations.js";
+import { requireGuardedReplies, upgradeMessage } from "../a2a-guard.js";
 import {
   acknowledgeA2AProgressDrain,
   clearA2AProgressDrain,
@@ -272,6 +273,12 @@ export function a2aAcknowledgementText(taskId: string, intervalSeconds: number):
   return `${receipt} Expect progress updates about every ${intervalSeconds} ${intervalSeconds === 1 ? "second" : "seconds"}.`;
 }
 
+function progressId(taskId: string, caller: string, text: string) {
+  return createHash("sha256")
+    .update(JSON.stringify([taskId, caller, "progress", text]))
+    .digest("hex");
+}
+
 function messageText(message: any): string {
   return (message?.parts ?? [])
     .map((part: any) => (typeof part?.text === "string" ? part.text : ""))
@@ -506,21 +513,8 @@ export function createA2AHandler(deps: {
         await id.a2aReply(data.task_id, {
           intent: "progress",
           text: progress.acknowledgementText,
-          ...(hosted
-            ? {
-                expectedCallerMessageId: data.message_id,
-                messageId: createHash("sha256")
-                  .update(
-                    JSON.stringify([
-                      data.task_id,
-                      data.message_id,
-                      "progress",
-                      progress.acknowledgementText,
-                    ]),
-                  )
-                  .digest("hex"),
-              }
-            : {}),
+          expectedCallerMessageId: data.message_id,
+          messageId: progressId(data.task_id, data.message_id!, progress.acknowledgementText),
         });
       } catch (error) {
         deps.logger.warn("a2a.acknowledgement_failed", {
@@ -598,7 +592,14 @@ export function createA2AHandler(deps: {
         saveProgress(deps.state, { ...progress, active: false });
         return false;
       }
-      await id.a2aReply(taskId, { intent: "progress", text });
+      const caller = latestTaskEntry(deps.state, taskId)?.messageId;
+      if (!caller) return false;
+      await id.a2aReply(taskId, {
+        intent: "progress",
+        text,
+        expectedCallerMessageId: caller,
+        messageId: progressId(taskId, caller, text),
+      });
       const now = Date.now();
       saveProgress(deps.state, {
         ...progress,
@@ -849,9 +850,7 @@ export function createA2AHandler(deps: {
         const task = await id.a2aTask(taskId);
         if (closing || settlingTasks.has(taskId)) return;
         if (authoritativeA2AData(task, data)) {
-          // Older SDKs silently discard expectedCallerMessageId.
-          const sdk = "@inkbox/sdk/conversation";
-          await import(sdk);
+          await requireGuardedReplies();
           if (closing || settlingTasks.has(taskId) || registry(deps.state)[key]?.replyIntentFenced)
             return;
           await id.a2aReply(taskId, {
@@ -988,7 +987,11 @@ export function createA2AHandler(deps: {
               const task = await id.a2aTask(taskId);
               if (TURN_STOPPED.has(normalizedState(task.state))) break;
               terminalAttempted = true;
-              await id.a2aReply(taskId, { intent, text: reply });
+              await id.a2aReply(taskId, {
+                intent,
+                text: reply,
+                expectedCallerMessageId: context.messageId,
+              });
               break;
             } catch (error) {
               if (intent !== "fail" || attempt >= FAIL_REPLY_ATTEMPTS) throw error;
@@ -1154,6 +1157,7 @@ export function createA2AHandler(deps: {
         if (type !== "a2a.task.created" && type !== "a2a.task.message") return;
         const id = await identity();
         if (typeof id.a2aTask !== "function") return;
+        await requireGuardedReplies();
         const task = await id.a2aTask(data.task_id);
         const normalized = authoritativeA2AData(task, { ...data, message_id: messageId });
         if (!normalized) return;
@@ -1208,6 +1212,12 @@ export function createA2AHandler(deps: {
         deps.logger.warn("a2a.sdk_upgrade_required", {
           requiredVersion: "0.5.9",
         });
+        return;
+      }
+      try {
+        await requireGuardedReplies();
+      } catch {
+        deps.logger.warn("a2a.sdk_upgrade_required", { message: upgradeMessage });
         return;
       }
       const persistedEntries = Object.entries(registry(deps.state)).sort(

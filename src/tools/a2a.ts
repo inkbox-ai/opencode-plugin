@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { activeA2ATurn, commitActiveA2ATurn, fenceActiveA2AReplyIntent } from "../a2a-context.js";
 import { findDelegationByTask, promoteAfterSend, recordBeforeSend } from "../a2a-delegations.js";
+import { requireGuardedReplies } from "../a2a-guard.js";
 import {
   acknowledgeA2AProgressDrain,
   clearA2AProgressDrain,
@@ -332,6 +333,7 @@ async function inboundIntent(
     if (context.replyIntentCommitted) {
       throw new Error("This inbound A2A task already has an outcome");
     }
+    await requireGuardedReplies();
     await context.beforeReplyIntent?.();
     fenceActiveA2AReplyIntent(sessionID, context);
     const coordinationToken = requestA2AProgressDrain(context.taskId);
@@ -354,7 +356,11 @@ async function inboundIntent(
         throw new Error("This A2A tool requires @inkbox/sdk with identity.a2aReply() support.");
       }
       terminalAttempted = true;
-      const result = await reply.call(identity, context.taskId, { intent, text });
+      const result = await reply.call(identity, context.taskId, {
+        intent,
+        text,
+        expectedCallerMessageId: context.messageId,
+      });
       commitActiveA2ATurn(sessionID, context);
       return formatJson(result);
     } catch (error) {
