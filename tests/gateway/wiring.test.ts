@@ -1748,8 +1748,11 @@ it("binds verified conversation context to one native submission and keeps it ou
   const binding = await persistentConversation(refreshed, "agent");
   expect(store.read().sessionScopes?.chat).toBe(binding.session_key);
   expect(store.getSession("chat")).not.toBe("legacy-session");
-  expect(prompt.background).toContain("fresh-turn-fact");
-  expect(prompt.background).not.toContain("one-turn-fact");
+  expect(prompt.background).toMatchObject({
+    reference: expect.any(String),
+    sessionKey: expect.any(String),
+  });
+  expect(JSON.stringify(prompt)).not.toMatch(/fresh-turn-fact|one-turn-fact/);
   expect(JSON.stringify(prompt.parts)).not.toContain("-turn-fact");
   expect(JSON.stringify(createStateStore(dir).read())).not.toContain("-turn-fact");
 });

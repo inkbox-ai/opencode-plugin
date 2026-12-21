@@ -556,7 +556,10 @@ export function createSessionManager(
       throw new Error("Expected a compatible hosted conversation.");
     if (deadline && Date.now() >= deadline) throw new BackgroundUnavailable("transient");
     await handoffs.get(turn.id)?.();
-    const background = conversation?.context;
+    const background = conversation && {
+      reference: conversation.reference,
+      sessionKey: conversation.session_key,
+    };
     const sessionID = await ensureSession(turn.chatKey, turn, conversation?.session_key);
     // Native counters are process-local, so wall time alone is insufficient
     // when the preceding assistant and this submission share a millisecond.

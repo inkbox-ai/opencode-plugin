@@ -839,7 +839,11 @@ describe("Companion durable host boundary", () => {
       activationId: "active",
       eventId: "event",
     });
-    expect(body.background).toContain("temporary history");
+    expect(body.background).toMatchObject({
+      reference: expect.any(String),
+      sessionKey: expect.any(String),
+    });
+    expect(JSON.stringify(body)).not.toContain("temporary history");
     expect(body.parts[0].text).toContain("fresh request");
     expect(JSON.stringify(d.state.listTurns())).not.toMatch(/temporary history|Historical Fred/);
     await d.mgr.close();

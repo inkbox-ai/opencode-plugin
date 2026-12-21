@@ -5,6 +5,7 @@ import { Plugin } from "@opencode/plugin";
 import { z } from "zod";
 import { createInkboxRuntime } from "./client.js";
 import { resolveConfig } from "./config.js";
+import { refreshBackground } from "./gateway/background.js";
 import { createStateStore, gatewayHome } from "./gateway/state.js";
 import { registerGatewayOwner } from "./host/gateway-owner.js";
 import { requestApproval } from "./host/v2-approval.js";
@@ -137,7 +138,11 @@ export default Plugin.define({
         });
     });
     const key = (sessionID: string, messageID: string) => `turn/${sessionID}/${messageID}`;
-    const backgrounds = new Map<string, { messageID: string; text: string }>();
+    const backgrounds = new Map<
+      string,
+      { messageID: string; reference: string; sessionKey: string }
+    >();
+    const inserted = new WeakSet<object>();
     await ctx.rpc.register(InkboxHost, {
       hello: async () => {
         const stateProbe = createStateStore().read().hostProbe;
@@ -169,7 +174,7 @@ export default Plugin.define({
         // model requests, each with a freshly assembled system prompt.
         backgrounds.delete(policy.sessionID);
         if (background) {
-          backgrounds.set(policy.sessionID, { messageID: policy.messageID, text: background });
+          backgrounds.set(policy.sessionID, { messageID: policy.messageID, ...background });
           if (backgrounds.size > 256) backgrounds.delete(backgrounds.keys().next().value!);
         }
         return { ready: true as const, backgroundReady: Boolean(background) };
@@ -218,8 +223,23 @@ export default Plugin.define({
         const background = backgrounds.get(policy.sessionID);
         if (background?.messageID !== policy.messageID)
           throw new Error("Conversation context unavailable.");
-        if (!event.system.some((part) => part.type === "text" && part.text === background.text))
-          event.system.push({ type: "text", text: background.text });
+        // Some hosts reuse the system array. Remove only our previous insertion.
+        for (let i = event.system.length - 1; i >= 0; i--)
+          if (inserted.has(event.system[i]!)) event.system.splice(i, 1);
+        const current = await refreshBackground(
+          { config, inkbox: runtime },
+          { backgroundRef: background.reference },
+        );
+        if (
+          backgrounds.get(policy.sessionID) !== background ||
+          current?.session_key !== background.sessionKey
+        )
+          throw new Error("Conversation context unavailable.");
+        if (current.context) {
+          const part = { type: "text" as const, text: current.context };
+          inserted.add(part);
+          event.system.push(part);
+        }
       }
       if (policy.system) event.system.push({ type: "text", text: policy.system });
       if (policy.tools)

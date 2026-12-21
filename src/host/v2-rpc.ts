@@ -29,7 +29,14 @@ export const InkboxHost = Rpc.define({
       }),
     },
     prepare: {
-      input: TurnPolicy.extend({ background: z.string().optional() }),
+      input: TurnPolicy.extend({
+        background: z
+          .object({
+            reference: z.string().min(1),
+            sessionKey: z.string().min(1),
+          })
+          .optional(),
+      }),
       output: z.object({ ready: z.literal(true), backgroundReady: z.boolean().optional() }),
     },
   },
