@@ -5320,7 +5320,7 @@ describe("hosted context recovery", () => {
     "restart",
     "unassigned",
     "limit",
-    "exhausted",
+    "outage",
   ];
   it.for(handoffScenarios)(
     "requires positive hosted task handoff before acknowledgement (%s)",
@@ -5338,10 +5338,19 @@ describe("hosted context recovery", () => {
         messages: [{ role: "caller", messageId: latest, parts: [{ text: "Hello" }] }],
       });
       const a2aReply = vi.fn(async (_taskId: string, _reply: { intent: string }) => task());
-      if (scenario === "restart") a2aReply.mockRejectedValueOnce(new Error("unavailable"));
+      if (scenario === "restart")
+        a2aReply.mockRejectedValueOnce({
+          statusCode: 429,
+          retryAfterSeconds: 90,
+          detail: { error: "a2a_outbound_quota_exceeded" },
+        });
       if (scenario === "limit")
-        a2aReply.mockRejectedValue({ statusCode: 409, detail: "A2A task message limit reached" });
-      if (scenario === "exhausted") a2aReply.mockRejectedValue({ statusCode: 503 });
+        a2aReply.mockRejectedValueOnce({
+          statusCode: 409,
+          detail: "A2A task message limit reached",
+        });
+      if (scenario === "outage")
+        for (let i = 0; i < 3; i++) a2aReply.mockRejectedValueOnce({ statusCode: 503 });
       const refreshHostedConversation = vi.fn(async () => ({
         id: "event",
         event_type: "a2a.task.created",
@@ -5408,18 +5417,25 @@ describe("hosted context recovery", () => {
           if (!available) vi.setSystemTime(deadline);
           await vi.advanceTimersByTimeAsync(250);
         }
-        if (scenario === "exhausted") {
-          for (const attempt of [1, 2]) {
-            await vi.waitFor(() => expect(a2aReply).toHaveBeenCalledTimes(attempt));
-            await vi.advanceTimersByTimeAsync(5000 * attempt);
+        if (scenario === "outage" || scenario === "limit") {
+          for (const attempt of scenario === "limit" ? [1] : [1, 2, 3]) {
+            await vi.waitFor(() => expect(entry().handoffAttempts).toBe(attempt));
+            expect(entry().state).not.toBe("finalized");
+            await vi.advanceTimersByTimeAsync(entry().handoffRetryAt - Date.now());
           }
         }
         if (scenario === "restart") {
           await vi.waitFor(() => expect(a2aReply).toHaveBeenCalledOnce());
           expect(entry().handoffFailed).toBe(true);
+          await vi.waitFor(() =>
+            expect(entry().handoffRetryAt).toBeGreaterThan(Date.now() + 89_000),
+          );
           await handler.close();
           handler = open();
           await handler.catchUp();
+          await vi.advanceTimersByTimeAsync(entry().handoffRetryAt - Date.now() - 1);
+          expect(a2aReply).toHaveBeenCalledOnce();
+          await vi.advanceTimersByTimeAsync(1);
         }
         await vi.waitFor(() => expect(entry().state).toBe("finalized"));
         if (available) {
@@ -5444,8 +5460,6 @@ describe("hosted context recovery", () => {
             state: scenario === "unassigned" ? "interrupted" : "failed",
             executionFenced: true,
           });
-          if (scenario === "limit") expect(entry().handoffReview).toBe("message_limit");
-          if (scenario === "exhausted") expect(entry().handoffReview).toBe("exhausted");
           if (scenario === "unassigned") {
             expect(entry().handoffReview).toBe("unassigned");
             expect(a2aReply).not.toHaveBeenCalled();
@@ -5470,8 +5484,9 @@ describe("hosted context recovery", () => {
           } else if (scenario === "superseded") expect(a2aReply).not.toHaveBeenCalled();
           else {
             expect(a2aReply).toHaveBeenCalledTimes(
-              scenario === "restart" ? 2 : scenario === "exhausted" ? 3 : 1,
+              scenario === "restart" || scenario === "limit" ? 2 : scenario === "outage" ? 4 : 1,
             );
+            for (const call of a2aReply.mock.calls) expect(call).toEqual(a2aReply.mock.calls[0]);
             expect(a2aReply).toHaveBeenLastCalledWith(
               "task",
               expect.objectContaining({

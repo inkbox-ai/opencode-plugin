@@ -68,6 +68,7 @@ interface RegistryEntry {
   assignedActivation?: string;
   handoffFailed?: boolean;
   handoffAttempts?: number;
+  handoffRetryAt?: number;
   handoffReview?: "message_limit" | "quota" | "refused" | "exhausted" | "unassigned";
   generation?: number;
   createdAt: number;
@@ -159,7 +160,12 @@ function persist(
         ...current[key],
         ...(assignedActivation ? { assignedActivation } : {}),
         ...(assignedActivation && current[key]?.handoffReview === "unassigned"
-          ? { handoffReview: undefined, handoffFailed: undefined, handoffAttempts: undefined }
+          ? {
+              handoffReview: undefined,
+              handoffFailed: undefined,
+              handoffAttempts: undefined,
+              handoffRetryAt: undefined,
+            }
           : {}),
         taskId: data.task_id,
         contextId: data.context_id,
@@ -835,36 +841,63 @@ export function createA2AHandler(deps: {
       entry.assignedActivation !== process.env.INKBOX_HOSTED_ACTIVATION_ID
     )
       return finish("unassigned");
-    // Reserve attempts durably before I/O so repeated restarts cannot reset the budget.
+    // This checkpoint prevents a crash during the read from replaying the turn.
+    deps.state.updateA2ATask(key, (value) => ({
+      ...(value as RegistryEntry),
+      handoffFailed: true,
+    }));
+    const pending = () => {
+      const current = registry(deps.state)[key];
+      return (
+        !closing &&
+        !settlingTasks.has(taskId) &&
+        current?.state !== "finalized" &&
+        current?.assignedActivation === entry.assignedActivation &&
+        !current.replyIntentFenced
+      );
+    };
     let attempts = entry.handoffAttempts ?? 0;
-    while (!closing && !settlingTasks.has(taskId)) {
-      if (attempts >= FAIL_REPLY_ATTEMPTS) return finish("exhausted");
-      attempts++;
-      deps.state.updateA2ATask(key, (value) => ({
-        ...(value as RegistryEntry),
-        handoffFailed: true,
-        handoffAttempts: attempts,
-      }));
+    let retryAt = entry.handoffRetryAt ?? 0;
+    while (pending()) {
+      const wait = retryAt - Date.now();
+      if (wait > 0) {
+        await waitForRetry(taskId, Math.min(wait, 2_000_000_000));
+        continue;
+      }
+      let reading = true;
       try {
         const id = await identity();
         const task = await id.a2aTask(taskId);
-        if (closing || settlingTasks.has(taskId)) return;
-        if (authoritativeA2AData(task, data)) {
-          await requireGuardedReplies();
-          if (closing || settlingTasks.has(taskId) || registry(deps.state)[key]?.replyIntentFenced)
-            return;
-          await id.a2aReply(taskId, {
-            intent: "fail",
-            expectedCallerMessageId: data.message_id,
-            text: "The worker could not obtain the task context before dispatch.",
-          });
-        }
+        reading = false;
+        if (!pending()) return;
+        if (!authoritativeA2AData(task, data)) return finish();
+        await requireGuardedReplies();
+        if (!pending()) return;
+        await id.a2aReply(taskId, {
+          intent: "fail",
+          expectedCallerMessageId: data.message_id,
+          messageId: createHash("sha256")
+            .update(JSON.stringify([key, "handoff-failed"]))
+            .digest("hex"),
+          text: "The worker could not obtain the task context before dispatch.",
+        });
         return finish();
       } catch (error) {
         const refusal = handoffRefusal(error);
-        if (refusal || attempts >= FAIL_REPLY_ATTEMPTS) return finish(refusal ?? "exhausted");
-        deps.logger.warn("a2a.handoff_failure_pending", { taskId });
-        await waitForRetry(taskId, RETRY_MS * 2 ** (attempts - 1));
+        if (reading && refusal === "refused") return finish(refusal);
+        const seconds = (error as { retryAfterSeconds?: number } | null)?.retryAfterSeconds;
+        const requested =
+          typeof seconds === "number" && Number.isFinite(seconds) ? seconds * 1000 : 0;
+        retryAt =
+          Date.now() +
+          Math.max(requested, Math.min(300_000, RETRY_MS * 2 ** Math.min(attempts, 6)));
+        attempts++;
+        deps.state.updateA2ATask(key, (value) => ({
+          ...(value as RegistryEntry),
+          handoffAttempts: attempts,
+          handoffRetryAt: retryAt,
+        }));
+        deps.logger.warn("a2a.handoff_failure_pending", { taskId, reason: refusal ?? "transient" });
       }
     }
   }
