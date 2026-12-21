@@ -2374,6 +2374,52 @@ export function createSessionManager(
 
     summarizeA2AProgress,
 
+    async retireSubmittedA2A(taskId, contextId, messageId) {
+      const submitted = deps.state
+        .listTurns()
+        .filter(
+          (turn) =>
+            turn.state === "submitted" &&
+            !turn.uncertainStage &&
+            turn.a2aContext?.taskId === taskId &&
+            turn.a2aContext.contextId === contextId &&
+            turn.a2aContext.messageId === messageId,
+        );
+      if (!submitted.length) return true;
+      // The host checks the session, children, background shells and pending work.
+      // Never abort a session that may already be processing another caller.
+      const result = await deps.opencode.session.status({ query: { directory: deps.directory } });
+      if (result.error || !result.data) return false;
+      let idle = true;
+      for (const turn of submitted) {
+        if (
+          !turn.sessionID ||
+          (result.data[turn.sessionID]?.type ?? "idle") !== "idle" ||
+          (turn.leaseUntil ?? 0) > Date.now()
+        ) {
+          idle = false;
+          continue;
+        }
+        if (!deps.state.claimTurn(turn.id, ownerId, LEASE_MS)) {
+          idle = false;
+          continue;
+        }
+        const retired = deps.state.transitionTurn(
+          turn.id,
+          ["submitted"],
+          {
+            state: "interrupted",
+            executionFenced: true,
+            ownerId: undefined,
+            leaseUntil: undefined,
+          },
+          ownerId,
+        );
+        if (retired) clearActiveA2ATurn(turn.sessionID, turn.a2aContext!);
+      }
+      return idle;
+    },
+
     async abortA2A(chatKey, taskId) {
       const turns = deps.state
         .listTurns()

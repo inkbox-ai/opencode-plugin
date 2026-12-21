@@ -391,6 +391,8 @@ export function createA2AHandler(deps: {
   const admissionLocks = new Map<string, Promise<void>>();
   const canceledTasks = new Map<string, { contextId: string; messageKeys: Set<string> }>();
   const settlingTasks = new Set<string>();
+  const reconcileTimers = new Map<string, NodeJS.Timeout>();
+  const reconciling = new Set<Promise<void>>();
   const retryWaiters = new Map<string, Set<() => void>>();
   const intervalSeconds = deps.config?.gateway.a2aProgressIntervalSeconds ?? 180;
   const intervalMs = intervalSeconds * 1000;
@@ -1256,59 +1258,73 @@ export function createA2AHandler(deps: {
       const persistedEntries = Object.entries(registry(deps.state)).sort(
         ([, left], [, right]) => right.updatedAt - left.updatedAt,
       );
-      // Repair entries finalized by older gateways before their queued turn was closed.
-      const queued = new Set(
+      // Repair old receipts without replaying a whole discovery scan on failure.
+      const pending = new Set(
         deps.state
           .listTurns()
           .flatMap((turn) =>
-            turn.state === "queued" && turn.a2aContext
+            (turn.state === "queued" || turn.state === "submitted") && turn.a2aContext
               ? [`${turn.a2aContext.taskId}:${turn.a2aContext.messageId}`]
               : [],
           ),
       );
-      const resumedTaskIds = new Set<string>();
-      for (const [key, entry] of persistedEntries) {
-        if (entry.state === "finalized") {
-          if (queued.has(key)) retire(deps.state, key);
-          continue;
-        }
-        if (!entry.replyIntentFenced && failedHandoff(key, entry.data)) {
-          start(key, entry.data);
-          continue;
-        }
+      const reconcile = async (key: string, attempt = 0): Promise<void> => {
+        if (closing || running.has(key)) return;
+        let retryAfter = 0;
         try {
-          const task = await id.a2aTask(entry.taskId);
-          if (TURN_STOPPED.has(normalizedState(task.state))) {
+          const entry = registry(deps.state)[key];
+          if (!entry) return;
+          if (entry.state === "finalized") {
+            if (!pending.has(key)) return;
             retire(deps.state, key);
-            await settleProgress(entry.taskId);
+          } else if (!entry.replyIntentFenced && failedHandoff(key, entry.data)) {
+            start(key, entry.data);
+            return;
           } else {
-            const normalized = authoritativeA2AData(task, entry.data);
-            if (!normalized) {
+            const task = await id.a2aTask(entry.taskId);
+            const current = registry(deps.state)[key];
+            if (closing || running.has(key) || !current || current.generation !== entry.generation)
+              return;
+            const normalized = authoritativeA2AData(task, current.data);
+            if (current.state === "finalized" || !normalized) {
               retire(deps.state, key);
-              continue;
-            }
-            if (entry.replyIntentFenced) {
-              persist(deps.state, key, normalized, entry.state);
-              resumedTaskIds.add(entry.taskId);
+              if (TURN_STOPPED.has(normalizedState(task.state))) await settleProgress(entry.taskId);
+            } else if (current.replyIntentFenced) {
               await settleProgress(entry.taskId);
-              continue;
+            } else {
+              persist(deps.state, key, normalized, current.state);
+              ensureProgressRecord(normalized);
+              await admit(key, normalized, "catchup");
+              return;
             }
-            if (resumedTaskIds.has(entry.taskId)) {
-              retire(deps.state, key);
-              continue;
-            }
-            resumedTaskIds.add(entry.taskId);
-            persist(deps.state, key, normalized, entry.state);
-            ensureProgressRecord(normalized);
-            await admit(key, normalized, "catchup");
           }
+          const done = await deps.sessions.retireSubmittedA2A?.(
+            entry.taskId,
+            entry.contextId,
+            entry.messageId,
+          );
+          if (done !== false) return;
         } catch (error) {
-          deps.logger.warn("a2a.registry_reconcile_failed", {
-            taskId: entry.taskId,
-            error: String(error),
-          });
+          const seconds = (error as { retryAfterSeconds?: number } | null)?.retryAfterSeconds;
+          if (typeof seconds === "number" && Number.isFinite(seconds)) retryAfter = seconds * 1000;
+          deps.logger.warn("a2a.registry_reconcile_failed", { key });
         }
-      }
+        if (closing || reconcileTimers.has(key)) return;
+        const delay = Math.max(retryAfter, Math.min(60_000, RETRY_MS * 2 ** Math.min(attempt, 4)));
+        const timer = setTimeout(
+          () => {
+            reconcileTimers.delete(key);
+            const work = reconcile(key, attempt + 1);
+            reconciling.add(work);
+            void work.finally(() => reconciling.delete(work));
+          },
+          Math.min(2_000_000_000, delay),
+        );
+        timer.unref?.();
+        reconcileTimers.set(key, timer);
+      };
+      for (const [key, entry] of persistedEntries)
+        if (entry.state !== "finalized" || pending.has(key)) await reconcile(key);
       try {
         const discoveredTaskIds = new Set<string>();
         for (const state of TURN_ACTIVE) {
@@ -1350,7 +1366,10 @@ export function createA2AHandler(deps: {
 
     async close() {
       closing = true;
+      for (const timer of reconcileTimers.values()) clearTimeout(timer);
+      reconcileTimers.clear();
       wakeRetryWaiters();
+      await Promise.allSettled([...reconciling]);
       await Promise.allSettled([...admissionLocks.values()]);
       const jobs = [...running.values()];
       try {

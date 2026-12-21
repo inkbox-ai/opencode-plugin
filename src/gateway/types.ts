@@ -232,6 +232,7 @@ export interface SessionManager {
     handoff?: { ready(): Promise<void>; resume(): void },
   ): Promise<string | undefined>;
   summarizeA2AProgress?(chatKey: string, taskId: string, previousUpdate: string): Promise<string>;
+  retireSubmittedA2A?(taskId: string, contextId: string, messageId: string): Promise<boolean>;
   abortA2A(chatKey: string, taskId: string): Promise<boolean>;
   // Control-command support.
   resetSession(

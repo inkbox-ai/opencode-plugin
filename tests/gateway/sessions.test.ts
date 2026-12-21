@@ -5197,10 +5197,10 @@ describe("hosted context recovery", () => {
     });
   }
 
-  it.for(["superseded", "terminal", "finalized", "submitted", "submitting", "legacy"])(
+  it.for(["superseded", "retry", "terminal", "finalized", "submitted", "submitting", "legacy"])(
     "reconciles hosted work after a crash (%s)",
     async (scenario, t) => {
-      if (!(await load())) return t.skip();
+      if (scenario === "legacy" && !(await load())) return t.skip();
       vi.stubEnv("INKBOX_HOSTED_ACTIVATION_ID", "active");
       const d = makeManager();
       d.config.gateway.localDelivery = true;
@@ -5264,15 +5264,24 @@ describe("hosted context recovery", () => {
           starts_agent: true,
         },
       }));
+      let reads = 0;
       Object.assign(d.identity, {
         a2aReply,
         refreshHostedConversation,
-        a2aTask: async () => ({
-          id: "task",
-          contextId: "context",
-          state: scenario === "terminal" ? "completed" : "working",
-          messages: [{ role: "caller", messageId: scenario === "superseded" ? "new" : "message" }],
-        }),
+        a2aTask: async () => {
+          if (scenario === "retry" && !reads++) throw new Error("Unavailable");
+          return {
+            id: "task",
+            contextId: "context",
+            state: scenario === "terminal" ? "completed" : "working",
+            messages: [
+              {
+                role: "caller",
+                messageId: scenario === "superseded" || scenario === "retry" ? "new" : "message",
+              },
+            ],
+          };
+        },
         async *iterA2ATasks() {},
       });
       const handler = createA2AHandler({
@@ -5284,6 +5293,7 @@ describe("hosted context recovery", () => {
       });
       try {
         if (!resumed && scenario !== "legacy") {
+          vi.useFakeTimers();
           d.state.saveTurn({ ...turn, id: "other", a2aContext: { ...context, messageId: "new" } });
           d.state.saveTurn({ ...turn, id: "child", state: "submitted" });
         }
@@ -5297,9 +5307,22 @@ describe("hosted context recovery", () => {
           const token = requestA2AProgressDrain("task");
           await waitForA2AProgressDrain("task", token, 1000);
         } else {
+          if (scenario === "retry") {
+            expect(d.state.getTurn("old")?.state).toBe("queued");
+            await vi.advanceTimersByTimeAsync(5000);
+            expect(reads).toBe(2);
+          }
           expect(d.state.getTurn("old")?.state).toBe("interrupted");
           expect(d.state.getTurn("other")?.state).toBe("queued");
-          expect(d.state.getTurn("child")?.state).toBe("submitted");
+          expect(d.state.getTurn("child")?.executionFenced).not.toBe(true);
+          delete d.statuses.session;
+          await vi.advanceTimersByTimeAsync(10_000);
+          expect(d.state.getTurn("child")).toMatchObject({
+            state: "interrupted",
+            executionFenced: true,
+          });
+          expect(d.opencode.session.abort).not.toHaveBeenCalled();
+          expect(d.opencode.session.promptAsync).not.toHaveBeenCalled();
           expect((d.state.read().a2aTasks as any)["task:message"].state).toBe("finalized");
         }
         expect(a2aReply).not.toHaveBeenCalled();
@@ -5307,6 +5330,7 @@ describe("hosted context recovery", () => {
       } finally {
         await handler.close();
         await d.mgr.close();
+        vi.useRealTimers();
       }
     },
   );
