@@ -28,12 +28,11 @@ jobs:
       - run: python3 -m unittest tests/live/test_a2a_preflight.py
       - run: pnpm build
 
-      # Keep the published dependency floor above. Exercise hosted recovery
-      # against an immutable SDK checkout until the conversation export ships.
       - uses: ./.github/actions/guarded-replies
-      - name: Verify guarded replies and hosted recovery with the candidate SDK
+        with:
+          test-source: 'true'
+      - name: Verify hosted recovery with the installed SDK
         run: |
-          npm --prefix node_modules/@inkbox/sdk test -- tests/a2a.test.ts -t "forwards both IDs on guarded"
           node_modules/.bin/vitest run --no-file-parallelism tests/a2a-guard.test.ts tests/conversation.test.ts \
             tests/gateway/sessions.test.ts tests/gateway/wiring.test.ts tests/gateway/a2a.test.ts
 

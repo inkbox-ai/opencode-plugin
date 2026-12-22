@@ -472,9 +472,8 @@ inbound events. What it does:
   `gateway.a2aProgressIntervalSeconds` or
   `INKBOX_A2A_PROGRESS_INTERVAL_SECONDS`; use `0` to disable periodic updates.
   Progress stays in task history and does not start a separate requester turn.
-  Serving inbound tasks requires `@inkbox/sdk` 0.7.63 or later with caller
-  guards and stable progress message IDs. If you receive tasks, keep your
-  existing plugin installed until the compatible SDK is available.
+  The plugin requires `@inkbox/sdk` 0.7.63 or later for caller guards and
+  stable progress message IDs.
 - **Computer events** (`computer.created`, `started`, `stopped`, `paused`,
   `resumed`, `failed`, `deleted`) for the identity's computers, from a webhook
   subscription or a hosted agent trigger, run in one session per computer,
@@ -598,7 +597,7 @@ Slack Companion context spans the channel within one identity, installation, and
 
 Generated files can be delivered with `inkbox_slack_upload_file`: provide an actual local `filePath` (1 byte–10 MiB), connection/conversation, and idempotency key. The plugin reads the bytes itself and retains the active source thread. It checkpoints the native tool call before upload, never replays an unknown outcome, and returns the real operation status/file ID. Inspect uncertain outcomes with `inkbox_slack_get_operation`; text saying “attached” is not delivery.
 
-Slack turns receive Slack-specific mrkdwn guidance; simple Markdown links/bold are repaired outside code. Progress is coalesced into native task updates when optional SDK streaming methods and backend capability are available; otherwise a single source-bound message is edited in place. The published SDK 0.7.15 is the supported baseline (`^0.7.15` permits later compatible upgrades). Inline DMs stay inline. Unknown progress creations are not retried or replaced, and progress failure never blocks the final answer. Progress uses bounded generic tool labels, never arguments, file paths, raw results, or delegation IDs. The progress journal requires a local filesystem with hard-link support; do not share the same plugin state directory between containers with separate PID namespaces.
+Slack turns receive Slack-specific mrkdwn guidance; simple Markdown links/bold are repaired outside code. Progress is coalesced into native task updates when optional SDK streaming methods and backend capability are available; otherwise a single source-bound message is edited in place. Inline DMs stay inline. Unknown progress creations are not retried or replaced, and progress failure never blocks the final answer. Progress uses bounded generic tool labels, never arguments, file paths, raw results, or delegation IDs. The progress journal requires a local filesystem with hard-link support; do not share the same plugin state directory between containers with separate PID namespaces.
 
 Verified native Stop acknowledges abort and confirms idle before releasing the queue; a later source can run after Stop or restart without replaying the old turn. An unverified stop or unknown crossed send remains fenced/inspectable rather than being guessed safe.
 

@@ -44,5 +44,5 @@ wait for completion before releasing an admitted event.
 
 OpenCode V1 requires 1.17.18 or newer because earlier versions do not provide a usable asynchronous
 plugin approval API. V2 supports 2.0.26 through 2.0.x. Source builds use pnpm 10 and the published SDK
-version in `pnpm-lock.yaml`. The plugin requires Inkbox SDK 0.7.54 or newer.
+version in `pnpm-lock.yaml`. The plugin requires Inkbox SDK 0.7.63 or newer.
 Packed native tests use synthetic model and MCP services and do not establish live account availability.
