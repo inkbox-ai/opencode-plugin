@@ -3,6 +3,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Inkbox, InkboxAPIError, InkboxConnectionError, MODEL_REFUSAL_REPLIES } from "@inkbox/sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../../src/a2a-guard.js", async (original) => ({
+  ...(await original<typeof import("../../src/a2a-guard.js")>()),
+  requireGuardedReplies: vi.fn(async () => {}),
+}));
+
+import { requestA2AProgressDrain, waitForA2AProgressDrain } from "../../src/a2a-progress.js";
 import type { ResolvedConfig } from "../../src/config.js";
 import { defaultGatewayConfig } from "../../src/config.js";
 import { createA2AHandler } from "../../src/gateway/a2a.js";
@@ -51,6 +58,7 @@ const tmpDirs: string[] = [];
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   delete process.env.INKBOX_OPENCODE_HOME;
   for (const dir of tmpDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -601,7 +609,7 @@ describe("durable async turns", () => {
     expect(d.identity.sendText).toHaveBeenCalledOnce();
   });
 
-  it("submits a durable queued turn after restart", async () => {
+  it("submits a plain durable queued turn after restart", async () => {
     const d = makeManager();
     const now = Date.now();
     d.state.saveTurn({
@@ -618,6 +626,7 @@ describe("durable async turns", () => {
 
     await d.mgr.catchUp();
     await vi.waitFor(() => expect(d.state.getTurn("msg_queued")?.state).toBe("completed"));
+    expect(d.state.getTurn("msg_queued")?.backgroundRef).toBeUndefined();
     expect(d.opencode.session.promptAsync).toHaveBeenCalledOnce();
   });
 
@@ -779,6 +788,73 @@ function snapshot() {
 }
 
 describe("Companion durable host boundary", () => {
+  it("checks the Companion snapshot without saving a second copy of the trigger or history", async (t) => {
+    const sdk = "@inkbox/sdk/conversation";
+    const { conversationReference } = await import(sdk).catch((error) => {
+      if (
+        error.code === "ERR_PACKAGE_PATH_NOT_EXPORTED" ||
+        /Missing ".\/conversation" specifier/.test(error.message)
+      )
+        return t.skip();
+      throw error;
+    });
+    const d = makeManager();
+    vi.stubEnv("INKBOX_HOSTED_ACTIVATION_ID", "active");
+    d.config.gateway.localDelivery = true;
+    Object.assign(d.opencode, { protocol: 2 });
+    const event = {
+      id: "event",
+      event_type: "message.received",
+      data: { message: { id: "live", direction: "inbound", thread_id: "conversation-1" } },
+      hosted_delivery: {
+        version: 1,
+        starts_agent: true,
+        activation_id: "active",
+        event_id: "event",
+        conversation: {
+          version: 1,
+          mode: "persistent",
+          activation_id: "active",
+          trigger_id: "event",
+          identity_id: d.identity.id,
+          organization_id: "org",
+          execution_id: "run",
+          scope_revision: "revision",
+          channel: "email",
+          conversation_id: "conversation-1",
+          live_ids: ["live"],
+          history: [],
+          facts: ["previous"],
+          memories: [],
+          recent: [],
+          truncated: false,
+        },
+      },
+    };
+    const reference = conversationReference(event);
+    event.hosted_delivery.conversation.facts = ["temporary history"];
+    const refreshHostedConversation = vi.fn(async () => event);
+    Object.assign(d.identity, { refreshHostedConversation });
+    const loadInitialization = vi.fn(async () => snapshot());
+    d.inkbox.getClient.mockResolvedValue({ companion: { loadInitialization } });
+    await d.mgr.acceptCompanion(companion(), "fresh request", undefined, reference);
+    await vi.waitFor(() => expect(d.opencode.session.promptAsync).toHaveBeenCalledOnce());
+    expect(loadInitialization).toHaveBeenCalledOnce();
+    const { body } = d.opencode.session.promptAsync.mock.calls[0][0];
+    expect(refreshHostedConversation).toHaveBeenCalledWith({
+      activationId: "active",
+      eventId: "event",
+    });
+    expect(body.background).toMatchObject({
+      reference: expect.any(String),
+      sessionKey: expect.any(String),
+    });
+    expect(JSON.stringify(body)).not.toContain("temporary history");
+    expect(body.parts[0].text).toContain("fresh request");
+    expect(JSON.stringify(d.state.listTurns())).not.toMatch(/temporary history|Historical Fred/);
+    await d.mgr.close();
+  });
+
   it("retains uncertain sends without replay and permits new Companion work after native completion", async () => {
     const d = makeManager();
     d.inkbox.getClient.mockResolvedValue({
@@ -1533,7 +1609,11 @@ describe("capture turns", () => {
     "fails a refused A2A task with the Inkbox reply (%s)",
     async (reason) => {
       expect(await failedA2ATask(refusedError(reason))).toEqual([
-        { intent: "fail", text: MODEL_REFUSAL_REPLIES[reason] },
+        {
+          intent: "fail",
+          expectedCallerMessageId: "message-1",
+          text: MODEL_REFUSAL_REPLIES[reason],
+        },
       ]);
     },
   );
@@ -1544,7 +1624,13 @@ describe("capture turns", () => {
         name: "APIError",
         data: { message: "Rate limit reached for requests", statusCode: 429 },
       }),
-    ).toEqual([{ intent: "fail", text: "The agent run failed before producing a result." }]);
+    ).toEqual([
+      {
+        intent: "fail",
+        expectedCallerMessageId: "message-1",
+        text: "The agent run failed before producing a result.",
+      },
+    ]);
   });
 
   async function failedSmsTurn(error: unknown) {
@@ -5096,4 +5182,451 @@ it("records a computer event before settling its delivery and refuses one during
   await deliver("evt-closing");
   await vi.waitFor(() => expect(delivery.status("evt-closing")).toBe("uncertain"));
   expect(d.state.listTurns()).toHaveLength(1);
+});
+
+describe("hosted context recovery", () => {
+  const sdk = "@inkbox/sdk/conversation";
+  async function load() {
+    return import(sdk).catch((error) => {
+      if (
+        error.code === "ERR_PACKAGE_PATH_NOT_EXPORTED" ||
+        /Missing ".\/conversation" specifier/.test(error.message)
+      )
+        return undefined;
+      throw error;
+    });
+  }
+
+  it.for(["superseded", "retry", "terminal", "finalized", "submitted", "submitting", "legacy"])(
+    "reconciles hosted work after a crash (%s)",
+    async (scenario, t) => {
+      if (scenario === "legacy" && !(await load())) return t.skip();
+      vi.stubEnv("INKBOX_HOSTED_ACTIVATION_ID", "active");
+      const d = makeManager();
+      d.config.gateway.localDelivery = true;
+      d.config.gateway.a2aProgressIntervalSeconds = 0;
+      const old = Date.now() - 7_200_000;
+      const data = { task_id: "task", context_id: "context", message_id: "message" };
+      const context = {
+        taskId: "task",
+        contextId: "context",
+        messageId: "message",
+        replyIntentCommitted: false,
+      };
+      const resumed = scenario === "submitted" || scenario === "submitting";
+      d.state.update({
+        a2aTasks: {
+          "task:message": {
+            ...context,
+            data,
+            createdAt: old,
+            updatedAt: old,
+            state: scenario === "finalized" ? "finalized" : "running",
+          },
+        },
+        a2aProgress: {
+          task: {
+            taskId: "task",
+            contextId: "context",
+            active: true,
+            acknowledgementDelivered: resumed,
+            startedAt: old,
+            nextDueAt: old,
+          },
+        },
+      });
+      const turn: DurableTurn = {
+        id: "old",
+        messageID: "old",
+        text: "Hello",
+        chatKey: "a2a:identity-1:context",
+        sessionID: "session",
+        a2aContext: context,
+        kind: "capture",
+        deliver: false,
+        state: scenario === "submitted" || scenario === "submitting" ? scenario : "queued",
+        createdAt: old,
+        updatedAt: old,
+        refreshDeadline: old + 3_600_000,
+      };
+      d.state.saveTurn(turn);
+      d.messages.set("session", [{ info: { id: "old", role: "user" }, parts: [] }]);
+      d.statuses.session = { type: "busy" };
+      const a2aReply = vi.fn();
+      const refreshHostedConversation = vi.fn(async () => ({
+        id: "event",
+        event_type: "a2a.task.created",
+        data,
+        hosted_delivery: {
+          version: 1,
+          activation_id: "active",
+          event_id: "event",
+          starts_agent: true,
+        },
+      }));
+      let reads = 0;
+      Object.assign(d.identity, {
+        a2aReply,
+        refreshHostedConversation,
+        a2aTask: async () => {
+          if (scenario === "retry" && !reads++) throw new Error("Unavailable");
+          return {
+            id: "task",
+            contextId: "context",
+            state: scenario === "terminal" ? "completed" : "working",
+            messages: [
+              {
+                role: "caller",
+                messageId: scenario === "superseded" || scenario === "retry" ? "new" : "message",
+              },
+            ],
+          };
+        },
+        async *iterA2ATasks() {},
+      });
+      const handler = createA2AHandler({
+        inkbox: d.inkbox as never,
+        sessions: d.mgr,
+        state: d.state,
+        logger: d.logger,
+        config: d.config,
+      });
+      try {
+        if (!resumed && scenario !== "legacy") {
+          vi.useFakeTimers();
+          d.state.saveTurn({ ...turn, id: "other", a2aContext: { ...context, messageId: "new" } });
+          d.state.saveTurn({ ...turn, id: "child", state: "submitted" });
+        }
+        await handler.catchUp();
+        if (scenario === "legacy") {
+          await vi.waitFor(() => expect(d.opencode.session.promptAsync).toHaveBeenCalledOnce());
+          expect(refreshHostedConversation).toHaveBeenCalledOnce();
+          return;
+        }
+        if (resumed) {
+          const token = requestA2AProgressDrain("task");
+          await waitForA2AProgressDrain("task", token, 1000);
+        } else {
+          if (scenario === "retry") {
+            expect(d.state.getTurn("old")?.state).toBe("queued");
+            await vi.advanceTimersByTimeAsync(5000);
+            expect(reads).toBe(2);
+          }
+          expect(d.state.getTurn("old")?.state).toBe("interrupted");
+          expect(d.state.getTurn("other")?.state).toBe("queued");
+          expect(d.state.getTurn("child")?.executionFenced).not.toBe(true);
+          delete d.statuses.session;
+          await vi.advanceTimersByTimeAsync(10_000);
+          expect(d.state.getTurn("child")).toMatchObject({
+            state: "interrupted",
+            executionFenced: true,
+          });
+          expect(d.opencode.session.abort).not.toHaveBeenCalled();
+          expect(d.opencode.session.promptAsync).not.toHaveBeenCalled();
+          expect((d.state.read().a2aTasks as any)["task:message"].state).toBe("finalized");
+        }
+        expect(a2aReply).not.toHaveBeenCalled();
+        expect(refreshHostedConversation).not.toHaveBeenCalled();
+      } finally {
+        await handler.close();
+        await d.mgr.close();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  const handoffScenarios = [
+    "available",
+    "webhook",
+    "timeout",
+    "revoked",
+    "superseded",
+    "restart",
+    "unassigned",
+    "limit",
+    "outage",
+    "denied",
+  ];
+  it.for(handoffScenarios)(
+    "requires positive hosted task handoff before acknowledgement (%s)",
+    async (scenario, t) => {
+      if (!(await load())) return t.skip();
+      vi.stubEnv("INKBOX_HOSTED_ACTIVATION_ID", "active");
+      vi.useFakeTimers();
+      const d = makeManager();
+      d.config.gateway.localDelivery = true;
+      let latest = "message";
+      const task = () => ({
+        id: "task",
+        contextId: "context",
+        state: "working",
+        messages: [{ role: "caller", messageId: latest, parts: [{ text: "Hello" }] }],
+      });
+      const a2aReply = vi.fn(async (_taskId: string, _reply: { intent: string }) => task());
+      if (scenario === "restart")
+        a2aReply.mockRejectedValueOnce({
+          statusCode: 429,
+          retryAfterSeconds: 90,
+          detail: { error: "a2a_outbound_quota_exceeded" },
+        });
+      if (scenario === "limit")
+        a2aReply.mockRejectedValueOnce({
+          statusCode: 409,
+          detail: "A2A task message limit reached",
+        });
+      if (scenario === "denied") a2aReply.mockRejectedValue({ statusCode: 422 });
+      if (scenario === "outage")
+        for (let i = 0; i < 3; i++) a2aReply.mockRejectedValueOnce({ statusCode: 503 });
+      const refreshHostedConversation = vi.fn(async () => ({
+        id: "event",
+        event_type: "a2a.task.created",
+        data: { task_id: "task", context_id: "context", message_id: latest },
+        hosted_delivery: {
+          version: 1,
+          activation_id: "active",
+          event_id: "event",
+          starts_agent: true,
+        },
+      }));
+      refreshHostedConversation.mockRejectedValueOnce({
+        statusCode: scenario === "revoked" ? 410 : 404,
+      });
+      Object.assign(d.identity, {
+        a2aReply,
+        refreshHostedConversation,
+        a2aTask: vi.fn(async () => task()),
+        async *iterA2ATasks() {
+          yield task();
+        },
+      });
+      const open = () =>
+        createA2AHandler({
+          inkbox: d.inkbox as never,
+          sessions: d.mgr,
+          state: d.state,
+          logger: d.logger,
+          config: d.config,
+        });
+      let handler = open();
+      const entry = () => (d.state.read().a2aTasks as any)["task:message"];
+      try {
+        if (!["unassigned", "available"].includes(scenario)) {
+          const event = {
+            provider: "inkbox",
+            verified: true,
+            eventType: "a2a.task.created",
+            headers: {},
+            body: {
+              id: "event",
+              hosted_delivery: {
+                version: 1,
+                activation_id: "active",
+                event_id: "event",
+                starts_agent: true,
+              },
+              data: { task_id: "task", context_id: "context", message_id: latest },
+            },
+          };
+          await handler.handle(event);
+          await handler.handle(event);
+        } else await handler.catchUp();
+        const available = scenario === "available" || scenario === "webhook";
+        if (scenario !== "revoked") {
+          await vi.waitFor(() =>
+            expect(d.state.listTurns()[0]).toMatchObject({ state: "queued", retryCount: 1 }),
+          );
+          expect(a2aReply).not.toHaveBeenCalled();
+          expect(d.opencode.session.promptAsync).not.toHaveBeenCalled();
+          const deadline = d.state.listTurns()[0].refreshDeadline!;
+          expect(deadline).toBeGreaterThanOrEqual(entry().createdAt + 3_600_000);
+          if (scenario === "superseded") latest = "new";
+          if (!available) vi.setSystemTime(deadline);
+          await vi.advanceTimersByTimeAsync(250);
+        }
+        if (scenario === "denied") {
+          await vi.waitFor(() => expect(entry().handoffDenial?.reason).toBe("refused"));
+          await handler.close();
+          vi.setSystemTime(entry().handoffDenial.since + 3_600_001);
+          handler = open();
+          await handler.catchUp();
+          await vi.waitFor(() => expect(entry().handoffReview).toBe("refused"));
+        }
+        if (scenario === "outage" || scenario === "limit") {
+          for (const attempt of scenario === "limit" ? [1] : [1, 2, 3]) {
+            await vi.waitFor(() => expect(entry().handoffAttempts).toBe(attempt));
+            expect(entry().state).not.toBe("finalized");
+            await vi.advanceTimersByTimeAsync(entry().handoffRetryAt - Date.now());
+          }
+        }
+        if (scenario === "restart") {
+          await vi.waitFor(() => expect(a2aReply).toHaveBeenCalledOnce());
+          expect(entry().handoffFailed).toBe(true);
+          await vi.waitFor(() =>
+            expect(entry().handoffRetryAt).toBeGreaterThan(Date.now() + 89_000),
+          );
+          await handler.close();
+          handler = open();
+          await handler.catchUp();
+          await vi.advanceTimersByTimeAsync(entry().handoffRetryAt - Date.now() - 1);
+          expect(a2aReply).toHaveBeenCalledOnce();
+          await vi.advanceTimersByTimeAsync(1);
+        }
+        await vi.waitFor(() => expect(entry().state).toBe("finalized"));
+        if (available) {
+          expect(a2aReply).toHaveBeenCalledWith(
+            "task",
+            expect.objectContaining({
+              intent: "progress",
+              expectedCallerMessageId: "message",
+              messageId: expect.stringMatching(/^[a-f0-9]{64}$/),
+            }),
+          );
+          expect(a2aReply.mock.calls.map(([, reply]) => reply.intent)).toEqual([
+            "progress",
+            "complete",
+          ]);
+          expect(d.opencode.session.promptAsync).toHaveBeenCalledOnce();
+        } else {
+          expect(d.opencode.session.promptAsync).not.toHaveBeenCalled();
+          expect(refreshHostedConversation).toHaveBeenCalledOnce();
+          expect(d.state.listTurns()).toHaveLength(1);
+          expect(d.state.listTurns()[0]).toMatchObject({
+            state: scenario === "unassigned" ? "interrupted" : "failed",
+            executionFenced: true,
+          });
+          if (scenario === "unassigned") {
+            expect(entry().handoffReview).toBe("unassigned");
+            expect(a2aReply).not.toHaveBeenCalled();
+            await handler.handle({
+              provider: "inkbox",
+              verified: true,
+              eventType: "a2a.task.created",
+              headers: {},
+              body: {
+                id: "event",
+                hosted_delivery: {
+                  version: 1,
+                  activation_id: "active",
+                  event_id: "event",
+                  starts_agent: true,
+                },
+                data: { task_id: "task", context_id: "context", message_id: latest },
+              },
+            });
+            await vi.waitFor(() => expect(d.opencode.session.promptAsync).toHaveBeenCalledOnce());
+            expect(entry().handoffReview).toBeUndefined();
+          } else if (scenario === "superseded") expect(a2aReply).not.toHaveBeenCalled();
+          else {
+            expect(a2aReply).toHaveBeenCalledTimes(
+              ["restart", "limit", "denied"].includes(scenario) ? 2 : scenario === "outage" ? 4 : 1,
+            );
+            for (const call of a2aReply.mock.calls) expect(call).toEqual(a2aReply.mock.calls[0]);
+            expect(a2aReply).toHaveBeenLastCalledWith(
+              "task",
+              expect.objectContaining({
+                intent: "fail",
+                expectedCallerMessageId: "message",
+              }),
+            );
+          }
+        }
+      } finally {
+        await handler.close();
+        await d.mgr.close();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("keeps a discovered task queued until the server proves it is plain", async (t) => {
+    if (!(await load())) return t.skip();
+    vi.stubEnv("INKBOX_HOSTED_ACTIVATION_ID", "active");
+    vi.useFakeTimers();
+    const d = makeManager();
+    d.config.gateway.localDelivery = true;
+    const refreshHostedConversation = vi.fn(async () => ({
+      id: "event",
+      event_type: "a2a.task.created",
+      data: { task_id: "task", context_id: "context", message_id: "message" },
+      hosted_delivery: {
+        version: 1,
+        activation_id: "active",
+        event_id: "event",
+        starts_agent: true,
+      },
+    }));
+    for (const statusCode of [404, 503, undefined, 503, 503, 503])
+      refreshHostedConversation.mockRejectedValueOnce(
+        Object.assign(new Error("private"), { statusCode }),
+      );
+    Object.assign(d.identity, { refreshHostedConversation });
+    try {
+      const run = d.mgr.runA2A("a2a:context", "task", {
+        taskId: "task",
+        messageId: "message",
+        contextId: "context",
+        replyIntentCommitted: false,
+      });
+      for (let i = 1; i <= 6; i++) {
+        await vi.waitFor(() =>
+          expect(d.state.listTurns()[0]).toMatchObject({ state: "queued", retryCount: i }),
+        );
+        if (i < 6) await vi.advanceTimersByTimeAsync(250 * 2 ** (i - 1));
+      }
+      expect(JSON.stringify(d.state.listTurns())).not.toContain("private");
+      expect(d.opencode.session.promptAsync).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.waitFor(() => expect(d.opencode.session.promptAsync).toHaveBeenCalledOnce());
+      expect(await run).toBe("reply");
+    } finally {
+      await d.mgr.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it.for([410, 503])(
+    "reports a definite dispatch failure for a revoked or exhausted message (%i)",
+    async (statusCode, t) => {
+      if (!(await load())) return t.skip();
+      vi.stubEnv("INKBOX_HOSTED_ACTIVATION_ID", "active");
+      vi.useFakeTimers();
+      let work!: DeliveryWork;
+      const d = makeManager(undefined, (deps) => {
+        work = new DeliveryWork(deps.state);
+        return createSessionManager({ ...deps, state: work.state });
+      });
+      d.config.gateway.localDelivery = true;
+      Object.assign(d.opencode, { protocol: 2 });
+      const refreshHostedConversation = vi.fn().mockRejectedValue({ statusCode });
+      Object.assign(d.identity, { refreshHostedConversation });
+      const reference = JSON.stringify([1, "active", "event", "digest"]);
+      try {
+        expect(
+          await work.dispatch("event", async () => {
+            await work.track(() => d.mgr.handleInbound(sms("hi", { backgroundRef: reference })));
+            return true;
+          }),
+        ).toBe("pending");
+        if (statusCode === 503) {
+          for (let i = 1; i <= 6; i++) {
+            await vi.waitFor(() => expect(refreshHostedConversation).toHaveBeenCalledTimes(i));
+            if (i < 6) await vi.advanceTimersByTimeAsync(250 * 2 ** (i - 1));
+          }
+          expect(work.status("event")).toBe("pending");
+          expect(refreshHostedConversation).toHaveBeenCalledTimes(6);
+          vi.setSystemTime(Date.now() + 3_600_000);
+          await vi.advanceTimersByTimeAsync(10_000);
+        }
+        await vi.waitFor(() =>
+          expect(work.status("event")).toEqual({ state: "failed", code: "native_dispatch_failed" }),
+        );
+        if (statusCode === 410) expect(refreshHostedConversation).toHaveBeenCalledOnce();
+        expect(d.opencode.session.promptAsync).not.toHaveBeenCalled();
+        expect(d.identity.sendText).not.toHaveBeenCalled();
+      } finally {
+        await d.mgr.close();
+        vi.useRealTimers();
+      }
+    },
+  );
 });

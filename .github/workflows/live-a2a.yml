@@ -32,7 +32,26 @@ concurrency:
   queue: max
 
 jobs:
+  reply-contract:
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 3
+    outputs:
+      available: ${{ steps.check.outputs.available }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check the live worker reply contract before creating tasks
+        id: check
+        env:
+          API_ORIGIN: ${{ vars.INKBOX_BASE_URL || 'https://inkbox.ai' }}
+        run: |
+          set -eo pipefail
+          python3 -m unittest discover -s tests/ci -p test_a2a_contract.py
+          curl -fsSL --retry 2 --connect-timeout 5 --max-time 20 "${API_ORIGIN%/}/openapi.json" |
+            python3 tests/ci/a2a_contract.py
+
   a2a:
+    needs: reply-contract
+    if: needs.reply-contract.outputs.available == 'true'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 40
     strategy:
@@ -81,6 +100,9 @@ jobs:
           bash "$GITHUB_WORKSPACE/tests/ci/npm_with_retry.sh" install --no-save --package-lock=false \
             @opencode-ai/sdk@1.17.18 @opencode-ai/plugin@1.17.18
           bash "$GITHUB_WORKSPACE/tests/ci/npm_with_retry.sh" install -g "opencode-ai@$HOST_VERSION"
+
+      - run: pnpm build
+      - uses: ./.github/actions/guarded-replies
 
       - name: Boot the AUT gateway
         env:

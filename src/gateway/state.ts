@@ -28,6 +28,7 @@ export type DurableTurnState =
   | "interrupted";
 
 export interface DurableTurn {
+  backgroundRef?: string;
   slackStopTargets?: string[];
   sourceIds?: string[];
   burstKey?: string;
@@ -42,6 +43,7 @@ export interface DurableTurn {
   companionPolicyReady?: boolean;
   retryAt?: number;
   retryCount?: number;
+  refreshDeadline?: number;
   wake?: boolean;
   controlHandled?: boolean;
   companion?: CompanionTurn;
@@ -61,7 +63,7 @@ export interface DurableTurn {
   output?: string;
   deliveryMessageId?: string;
   error?: string;
-  failureCode?: ModelFailureCode;
+  failureCode?: ModelFailureCode | "native_dispatch_failed";
   ownerId?: string;
   leaseUntil?: number;
   createdAt: number;
@@ -88,6 +90,8 @@ export interface GatewayState {
   // chatKey -> opencode session id
   sessions: Record<string, string>;
   sessionGenerations?: Record<string, number>;
+  // The SDK binding digest belongs to the current native session only.
+  sessionScopes?: Record<string, string>;
   turns: Record<string, DurableTurn>;
   replyTargets: Record<string, ReplyTarget>;
   permissions: Record<string, DurablePermission>;
@@ -125,12 +129,16 @@ export interface StateStore {
   updateSlackSend(key: string, update: (entry: unknown) => unknown): void;
   updateWhatsAppSend(key: string, update: (entry: unknown) => unknown): void;
   updateIMessageSend(key: string, update: (entry: unknown) => unknown): void;
-  updateA2ATask(key: string, update: (entry: unknown) => unknown): void;
+  updateA2ATask(
+    key: string,
+    update: (entry: unknown, turns: GatewayState["turns"]) => unknown,
+  ): void;
   setSession(
     chatKey: string,
     sessionID: string,
     owner?: { turnId: string; ownerId: string },
     expected?: { sessionID: string; generation: number },
+    scope?: string,
   ): boolean;
   getSession(chatKey: string): string | undefined;
   clearSession(
@@ -301,12 +309,12 @@ export function createStateStore(dir: string = gatewayHome()): StateStore {
           state.a2aTasks && typeof state.a2aTasks === "object"
             ? (state.a2aTasks as Record<string, unknown>)
             : {};
-        const entry = update(tasks[key]);
+        const entry = update(tasks[key], state.turns);
         if (entry === undefined) return [state, undefined];
         return [{ ...state, a2aTasks: { ...tasks, [key]: entry } }, undefined];
       });
     },
-    setSession(chatKey, sessionID, owner, expected) {
+    setSession(chatKey, sessionID, owner, expected, scope) {
       return mutate((state) => {
         checkSessionOwner(state, owner);
         if (
@@ -315,9 +323,13 @@ export function createStateStore(dir: string = gatewayHome()): StateStore {
             (state.sessionGenerations?.[chatKey] ?? 0) !== expected.generation)
         )
           return [state, false];
+        const sessionScopes = { ...state.sessionScopes };
+        if (scope) sessionScopes[chatKey] = scope;
+        else delete sessionScopes[chatKey];
         return [
           {
             ...state,
+            sessionScopes,
             sessions: { ...state.sessions, [chatKey]: sessionID },
             sessionGenerations: {
               ...state.sessionGenerations,
@@ -338,6 +350,8 @@ export function createStateStore(dir: string = gatewayHome()): StateStore {
         if (expected && expected.generation !== generation) return [state, false];
         const sessions = { ...state.sessions };
         delete sessions[chatKey];
+        const sessionScopes = { ...state.sessionScopes };
+        delete sessionScopes[chatKey];
         const turns = { ...state.turns };
         for (const id of expected?.contextIds ?? []) {
           const turn = turns[id];
@@ -348,6 +362,7 @@ export function createStateStore(dir: string = gatewayHome()): StateStore {
           {
             ...state,
             sessions,
+            sessionScopes,
             turns,
             sessionGenerations: { ...state.sessionGenerations, [chatKey]: generation + 1 },
           },

@@ -29,6 +29,7 @@ import {
   whatsappDestination,
 } from "../whatsapp-groups.js";
 import { explicitWhatsAppReplyState, hasExplicitWhatsAppReply } from "../whatsapp-native.js";
+import { BackgroundUnavailable, refreshBackground } from "./background.js";
 import {
   assertCompanionSize,
   COMPANION_MAX_BYTES,
@@ -186,6 +187,7 @@ export function createSessionManager(
 ): SessionManager & { acceptCompanion: NonNullable<SessionManager["acceptCompanion"]> } {
   const keys = new Map<string, PerKey>();
   const waiters = new Map<string, TurnWaiter[]>();
+  const handoffs = new Map<string, () => Promise<void>>();
   const ownerId = randomUUID();
   let closing = false;
   const activity = createSlackActivity(
@@ -395,7 +397,11 @@ export function createSessionManager(
     return dir === undefined || dir === deps.directory;
   }
 
-  async function ensureSession(chatKey: string, turn: DurableTurn): Promise<string> {
+  async function ensureSession(
+    chatKey: string,
+    turn: DurableTurn,
+    scope?: string,
+  ): Promise<string> {
     const generation = generations.get(chatKey) ?? 0;
     const check = () => {
       if (
@@ -406,7 +412,10 @@ export function createSessionManager(
         throw new HostedCaptureDeferredError();
     };
     const snapshot = deps.state.read();
-    const existing = snapshot.sessions[chatKey];
+    // Keep queue ownership, resets and approvals on the existing route. Never
+    // reopen a transcript across grants or mix enriched and plain deliveries.
+    const existing =
+      snapshot.sessionScopes?.[chatKey] === scope ? snapshot.sessions[chatKey] : undefined;
     if (existing) {
       const usable = await sessionUsable(existing);
       check();
@@ -422,10 +431,11 @@ export function createSessionManager(
               sessionID: existing,
               generation: expectedGeneration,
             },
+            scope,
           )
         )
           return existing;
-        return ensureSession(chatKey, turn);
+        return ensureSession(chatKey, turn, scope);
       }
       if (
         !deps.state.clearSession(
@@ -437,7 +447,7 @@ export function createSessionManager(
           },
         )
       )
-        return ensureSession(chatKey, turn);
+        return ensureSession(chatKey, turn, scope);
     }
     const res = await deps.opencode.session.create({
       body: { title: `inkbox:${chatKey}` },
@@ -447,7 +457,7 @@ export function createSessionManager(
     const id = (res as any)?.data?.id ?? (res as any)?.id;
     if (!id || (res as any)?.error)
       throw new Error("Host session startup failed before submission.");
-    deps.state.setSession(chatKey, id, { turnId: turn.id, ownerId });
+    deps.state.setSession(chatKey, id, { turnId: turn.id, ownerId }, undefined, scope);
     return id;
   }
 
@@ -536,9 +546,21 @@ export function createSessionManager(
     await authorizeRoute(turn);
     activityEvent(turn, "accepted");
     turn = includeContext(turn);
-    const sessionID = turn.sessionID ?? (await ensureSession(turn.chatKey, turn));
     const body = await promptBody(turn);
     if (turn.companion) assertCompanionSize(JSON.stringify(body));
+    // Legacy turns carried an admission deadline even before the first lookup.
+    const deadline = turn.a2aContext && turn.retryCount && turn.refreshDeadline;
+    if (deadline && Date.now() >= deadline) throw new BackgroundUnavailable("transient");
+    const conversation = await refreshBackground(deps, turn);
+    if (conversation && deps.opencode.protocol !== 2)
+      throw new Error("Expected a compatible hosted conversation.");
+    if (deadline && Date.now() >= deadline) throw new BackgroundUnavailable("transient");
+    await handoffs.get(turn.id)?.();
+    const background = conversation && {
+      reference: conversation.reference,
+      sessionKey: conversation.session_key,
+    };
+    const sessionID = await ensureSession(turn.chatKey, turn, conversation?.session_key);
     // Native counters are process-local, so wall time alone is insufficient
     // when the preceding assistant and this submission share a millisecond.
     const precedingMessageID =
@@ -555,6 +577,7 @@ export function createSessionManager(
     if (closing) throw new HostedCaptureDeferredError();
     assertCompanionLocallyAllowed(turn);
     await authorizeRoute(turn);
+    if (closing) throw new HostedCaptureDeferredError();
     if (!deps.state.claimTurn(turn.id, ownerId, LEASE_MS))
       throw new Error("Durable turn lease was lost.");
     const next = deps.state.transitionTurn(
@@ -562,6 +585,9 @@ export function createSessionManager(
       ["queued"],
       {
         state: "submitting",
+        retryCount: undefined,
+        retryAt: undefined,
+        refreshDeadline: undefined,
         sessionID,
         // Native history ordering follows the prompt ID, not queue admission.
         messageID:
@@ -584,7 +610,11 @@ export function createSessionManager(
       const res = await deps.opencode.session.promptAsync({
         path: { id: sessionID },
         query: { directory: deps.directory },
-        body: { ...body, messageID: next.messageID } as never,
+        body: {
+          ...body,
+          messageID: next.messageID,
+          ...(background ? { background } : {}),
+        } as never,
       });
       const err = (res as any)?.error;
       if (err) throw new Error(`session.promptAsync failed: ${JSON.stringify(err).slice(0, 300)}`);
@@ -698,7 +728,7 @@ export function createSessionManager(
   }
 
   function includeContext(turn: DurableTurn): DurableTurn {
-    if (turn.contextIds) return turn;
+    if (turn.contextIds || turn.backgroundRef) return turn;
     const context = deps.state
       .listTurns()
       .filter(
@@ -894,9 +924,10 @@ export function createSessionManager(
             cc: [...(context.cc ?? [])],
           };
         }
-        const snapshotText =
-          snapshot.text +
-          (snapshot.notices?.length ? `\nNotices: ${JSON.stringify(snapshot.notices)}` : "");
+        const snapshotText = turn.backgroundRef
+          ? ""
+          : snapshot.text +
+            (snapshot.notices?.length ? `\nNotices: ${JSON.stringify(snapshot.notices)}` : "");
         if (
           !deps.state.claimTurn(turn.id, ownerId, LEASE_MS) ||
           deps.state.getTurn(turn.id)?.state === "interrupted"
@@ -911,14 +942,16 @@ export function createSessionManager(
             companion: {
               ...c,
               hydrated: true,
-              voiceNoteInSnapshot: snapshotHasVoiceNote(
-                c.voiceNoteEvent && voiceNoteMessage(c.voiceNoteEvent),
-                snapshot.entries,
-                // Slack snapshot text keeps the original message, including any leading mention.
-                (c.slack ? c.slack.rawText : c.rawText) ?? "",
-                // A Slack note is keyed by its verified archive source.
-                c.slack ? c.sourceId : c.voiceNoteEvent && voiceNoteSourceId(c.voiceNoteEvent),
-              ),
+              voiceNoteInSnapshot:
+                !turn.backgroundRef &&
+                snapshotHasVoiceNote(
+                  c.voiceNoteEvent && voiceNoteMessage(c.voiceNoteEvent),
+                  snapshot.entries,
+                  // Slack snapshot text keeps the original message, including any leading mention.
+                  (c.slack ? c.slack.rawText : c.rawText) ?? "",
+                  // A Slack note is keyed by its verified archive source.
+                  c.slack ? c.sourceId : c.voiceNoteEvent && voiceNoteSourceId(c.voiceNoteEvent),
+                ),
             },
           }),
         ])[0];
@@ -934,7 +967,7 @@ export function createSessionManager(
         history.historySourceIds?.includes(c.sourceId)
       )
         return deps.state.updateTurn(turn.id, { state: "delivered" }) ?? turn;
-      if (history.historySourceIds?.includes(c.sourceId))
+      if (!turn.backgroundRef && history.historySourceIds?.includes(c.sourceId))
         liveContent = `Current receipt: ${c.sourceId}; sender_access=${c.senderAccess ?? "unknown"}. Its message is in the initialization above.`;
     }
     if (!target) throw new Error("Companion reply target is unavailable.");
@@ -1373,11 +1406,23 @@ export function createSessionManager(
         ["hydrating", "queued", "completed", "submitted"].includes(latest.state)
       ) {
         const retryCount = (latest.retryCount ?? 0) + 1;
-        if ((retryCount > 5 || failureCode) && !retryableRead(err)) {
+        // A 404 is inconclusive. At the deadline the task owner must recheck
+        // authorization before taking any terminal action.
+        const background = err instanceof BackgroundUnavailable && latest.state === "queued";
+        const refreshDeadline =
+          (latest.a2aContext && !latest.retryCount ? undefined : latest.refreshDeadline) ??
+          Date.now() + 60 * 60_000;
+        const exhausted = background
+          ? err.kind === "revoked" ||
+            Date.now() >= refreshDeadline ||
+            (!latest.a2aContext && err.kind === "invalid")
+          : (retryCount > 5 || failureCode) && !retryableRead(err);
+        if (exhausted) {
           deps.state.updateTurn(id, {
             retryCount,
             retryAt: undefined,
-            state: latest.companion && !failureCode ? "paused" : "failed",
+            state: latest.companion && !failureCode && !background ? "paused" : "failed",
+            ...(background ? { failureCode: "native_dispatch_failed" as const } : {}),
             ...(failureCode ? { failureCode } : {}),
             // These persisted states precede the submission checkpoint. Keep
             // the failed receipt without blocking new, independently valid work.
@@ -1389,8 +1434,16 @@ export function createSessionManager(
           settle(id, undefined, err);
           return;
         }
-        const retryAt = Date.now() + Math.min(60_000, POLL_MS * 2 ** Math.min(retryCount - 1, 8));
-        deps.state.updateTurn(id, { retryCount, retryAt, error: String(err) });
+        const retryAt = Math.min(
+          Date.now() + Math.min(60_000, POLL_MS * 2 ** Math.min(retryCount - 1, 8)),
+          background && latest.a2aContext ? refreshDeadline : Infinity,
+        );
+        deps.state.updateTurn(id, {
+          retryCount,
+          retryAt,
+          error: String(err),
+          ...(background ? { refreshDeadline } : {}),
+        });
         const timer = setTimeout(() => {
           const pending = deps.state.getTurn(id);
           if (!closing && pending) enqueue(pending);
@@ -1776,7 +1829,7 @@ export function createSessionManager(
                 turn.replyTarget.conversationId === conversationId)),
         );
     },
-    async acceptCompanion(companion, text, target) {
+    async acceptCompanion(companion, text, target, backgroundRef) {
       if (closing) throw new Error("Gateway is closing; retry Companion delivery.");
       const chatKey = companionChatKey(
         companion.identityId,
@@ -1787,6 +1840,7 @@ export function createSessionManager(
       const candidate = makeTurn(chatKey, "capture", text, true, target, {
         id: `${chatKey}:event:${companion.sourceId}`,
         state: "hydrating",
+        backgroundRef,
         companion: { ...companion, content: text },
       });
       const existing = deps.state.getTurn(candidate.id);
@@ -2116,6 +2170,11 @@ export function createSessionManager(
           )
       )
         return;
+      if (msg.backgroundRef) {
+        turn.backgroundRef = msg.backgroundRef;
+        turn.burstKey = undefined;
+        turn.retryAt = undefined;
+      }
       if (turn.burstKey) {
         const previous = deps.state
           .listTurns()
@@ -2150,6 +2209,7 @@ export function createSessionManager(
         .filter(
           (candidate) =>
             !candidate.replyTarget?.whatsappSource &&
+            !(candidate.backgroundRef && candidate.state === "queued") &&
             !(
               msg.slack ||
               msg.whatsappSource ||
@@ -2179,7 +2239,9 @@ export function createSessionManager(
           .abort({ path: { id: sessionID }, query: { directory: deps.directory } })
           .catch(() => {});
       }
-      if (msg.slack || msg.imessageSource || msg.whatsappSource) {
+      // The durable turn now owns the delivery. Keeping the routing promise
+      // open would turn a known refresh failure into an uncertain receipt.
+      if (msg.backgroundRef || msg.slack || msg.imessageSource || msg.whatsappSource) {
         enqueue(turn);
         return;
       }
@@ -2253,7 +2315,7 @@ export function createSessionManager(
       );
     },
 
-    async runHostedCapture(chatKey, text, capture) {
+    async runHostedCapture(chatKey, text, capture, backgroundRef) {
       if (closing) throw new HostedCaptureDeferredError();
       const existing = hostedMatch(capture);
       if (existing?.state === "completed") {
@@ -2267,6 +2329,7 @@ export function createSessionManager(
         existing ??
         makeTurn(chatKey, "capture", text, false, deps.state.getReplyTarget(chatKey), {
           hostedCapture: capture,
+          backgroundRef,
         });
       return promiseFor(turn, true);
     },
@@ -2287,16 +2350,75 @@ export function createSessionManager(
       return turn.state === "completed" ? "completed" : "pending";
     },
 
-    async runA2A(chatKey, text, context) {
+    async runA2A(chatKey, text, context, backgroundRef, handoff) {
       if (closing) return undefined;
       const existing = a2aMatch(context);
       if (existing?.state === "completed") return existing.output;
-      return promiseFor(
-        existing ?? makeTurn(chatKey, "capture", text, false, undefined, { a2aContext: context }),
-      );
+      const turn =
+        existing ??
+        makeTurn(chatKey, "capture", text, false, undefined, {
+          a2aContext: context,
+          backgroundRef,
+        });
+      if (handoff && turn.state === "queued") {
+        handoffs.set(turn.id, handoff.ready);
+      } else if (handoff && (turn.state === "submitting" || turn.state === "submitted")) {
+        handoff.resume();
+      }
+      try {
+        return await promiseFor(turn);
+      } finally {
+        handoffs.delete(turn.id);
+      }
     },
 
     summarizeA2AProgress,
+
+    async retireSubmittedA2A(taskId, contextId, messageId) {
+      const submitted = deps.state
+        .listTurns()
+        .filter(
+          (turn) =>
+            turn.state === "submitted" &&
+            !turn.uncertainStage &&
+            turn.a2aContext?.taskId === taskId &&
+            turn.a2aContext.contextId === contextId &&
+            turn.a2aContext.messageId === messageId,
+        );
+      if (!submitted.length) return true;
+      // The host checks the session, children, background shells and pending work.
+      // Never abort a session that may already be processing another caller.
+      const result = await deps.opencode.session.status({ query: { directory: deps.directory } });
+      if (result.error || !result.data) return false;
+      let idle = true;
+      for (const turn of submitted) {
+        if (
+          !turn.sessionID ||
+          (result.data[turn.sessionID]?.type ?? "idle") !== "idle" ||
+          (turn.leaseUntil ?? 0) > Date.now()
+        ) {
+          idle = false;
+          continue;
+        }
+        if (!deps.state.claimTurn(turn.id, ownerId, LEASE_MS)) {
+          idle = false;
+          continue;
+        }
+        const retired = deps.state.transitionTurn(
+          turn.id,
+          ["submitted"],
+          {
+            state: "interrupted",
+            executionFenced: true,
+            ownerId: undefined,
+            leaseUntil: undefined,
+          },
+          ownerId,
+        );
+        if (retired) clearActiveA2ATurn(turn.sessionID, turn.a2aContext!);
+      }
+      return idle;
+    },
 
     async abortA2A(chatKey, taskId) {
       const turns = deps.state

@@ -2,7 +2,13 @@
 
 ## 0.2.34 (unreleased)
 
+### Added
+
+- Keep hosted conversation history separate from the live request and support scoped replies in isolated turns.
+
 ### Fixed
+
+- Recheck the current caller after an acknowledgement conflict so a busy replay key cannot silently drop an incoming task.
 
 - Bound the policy handshake to five seconds, retry a dropped connection once and log successful recovery.
 

@@ -5,6 +5,7 @@ import { ClientError } from "@opencode/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { configuredPackages, installWrapper, wrapperSource } from "../src/cli/wrappers.js";
 import { resolveConfig } from "../src/config.js";
+import * as backgroundModule from "../src/gateway/background.js";
 import { classifyModelFailure } from "../src/gateway/model-failure.js";
 import { createStateStore } from "../src/gateway/state.js";
 import { registerGatewayOwner } from "../src/host/gateway-owner.js";
@@ -505,7 +506,8 @@ describe("V2 policy handshake", () => {
     vi.unstubAllEnvs();
   });
 
-  async function fixture() {
+  async function fixture(fresh = false) {
+    let methods: any;
     vi.stubEnv("INKBOX_OPENCODE_HOME", temporary());
     const list = vi.fn().mockResolvedValue({ data: [{ type: "user", id: "msg_1" }], cursor: {} });
     const first = vi.fn();
@@ -526,12 +528,14 @@ describe("V2 policy handshake", () => {
       storage: {
         get: async (key: string) =>
           key === "turn/ses_1/msg_1"
-            ? {
-                sessionID: "ses_1",
-                messageID: "msg_1",
-                system: "Test policy",
-                tools: { allowed: true },
-              }
+            ? fresh
+              ? set.mock.calls.find(([k]) => k === key)?.[1]
+              : {
+                  sessionID: "ses_1",
+                  messageID: "msg_1",
+                  system: "Test policy",
+                  tools: { allowed: true },
+                }
             : undefined,
         set,
       },
@@ -543,14 +547,16 @@ describe("V2 policy handshake", () => {
         },
       },
       session: {
-        get: async () => ({ metadata: { inkboxHost: 1 } }),
+        get: async () => ({ metadata: { inkboxHost: 1 }, location: { directory: "/fixture" } }),
         hook: async (name: string, fn: typeof context) => {
           if (name === "context") context = fn;
         },
       },
       rpc: {
-        register: async (_contract: unknown, handlers: any) =>
-          next.mockImplementation(handlers.hello),
+        register: async (_contract: unknown, handlers: any) => {
+          methods = handlers;
+          next.mockImplementation(handlers.hello);
+        },
       },
     } as any);
     const checked = host.mock.calls[0]?.[0];
@@ -567,9 +573,41 @@ describe("V2 policy handshake", () => {
       warn,
       before,
       checked,
+      methods,
       prepare: () => context(event),
     };
   }
+
+  it("passes temporary context once per request without recording it in the message policy", async () => {
+    const f = await fixture(true);
+    f.first.mockImplementation(f.methods.hello);
+    const policy = { sessionID: "ses_1", messageID: "msg_1", requiresBackground: true };
+    await expect(f.methods.prepare(policy)).rejects.toThrow();
+    const background = { reference: "source", sessionKey: "scope" };
+    const fresh = {
+      task: false,
+      reference: "source",
+      session_key: "scope",
+      context: "one-turn fact",
+    };
+    const refresh = vi
+      .spyOn(backgroundModule, "refreshBackground")
+      .mockResolvedValueOnce(fresh)
+      .mockResolvedValueOnce({ ...fresh, context: "" })
+      .mockResolvedValueOnce({ ...fresh, session_key: "other" })
+      .mockRejectedValueOnce(new Error("revoked"));
+    expect(await f.methods.prepare({ ...policy, background })).toMatchObject({
+      backgroundReady: true,
+    });
+    await f.prepare();
+    expect(f.event.system).toEqual([{ type: "text", text: "one-turn fact" }]);
+    await f.prepare();
+    expect(f.event.system).toEqual([]);
+    await expect(f.prepare()).rejects.toThrow("unavailable");
+    await expect(f.prepare()).rejects.toThrow("revoked");
+    expect(refresh).toHaveBeenCalledTimes(4);
+    expect(JSON.stringify(f.set.mock.calls)).not.toMatch(/one-turn fact|source/);
+  });
 
   it("reconnects once and applies the saved policy once", async () => {
     const f = await fixture();

@@ -28,6 +28,14 @@ jobs:
       - run: python3 -m unittest tests/live/test_a2a_preflight.py
       - run: pnpm build
 
+      - uses: ./.github/actions/guarded-replies
+        with:
+          test-source: 'true'
+      - name: Verify hosted recovery with the installed SDK
+        run: |
+          node_modules/.bin/vitest run --no-file-parallelism tests/a2a-guard.test.ts tests/conversation.test.ts \
+            tests/gateway/sessions.test.ts tests/gateway/wiring.test.ts tests/gateway/a2a.test.ts
+
   # Same contract suite canary runs on a schedule, but here it gates PRs so a
   # host bump that breaks the plugin interface is visible at review time.
   contract-latest:

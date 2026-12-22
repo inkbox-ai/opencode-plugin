@@ -8,6 +8,7 @@ export interface CommandDeps {
   sessions: SessionManager;
   logger: GatewayLogger;
   directory: string;
+  managedDelivery?: boolean;
   // Health probe (reachability + channels + tunnel), wired by the orchestrator.
   health(): Promise<Record<string, unknown>>;
 }
@@ -58,6 +59,10 @@ export async function handleCommand(
     case "/usage":
       return usageReport(deps, chatKey);
     case "/resume":
+      // The workspace list includes unrelated senders and browser sessions.
+      // Only a verified conversation binding can select a hosted transcript.
+      if (deps.managedDelivery)
+        return "This conversation resumes automatically. Use /new to start fresh.";
       return resumeList(deps);
     default:
       return `Unknown command ${word}. Try /clear, /stop, /status, /health, or /usage.`;

@@ -1,6 +1,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../../src/a2a-guard.js", async (original) => ({
+  ...(await original<typeof import("../../src/a2a-guard.js")>()),
+  requireGuardedReplies: vi.fn(async () => {}),
+}));
+
 import { a2aTurnContextPath, clearActiveA2ATurn, setActiveA2ATurn } from "../../src/a2a-context.js";
 import {
   clearA2AProgressDrain,
@@ -232,6 +238,7 @@ describe("a2aTools", () => {
 
     expect(identity.a2aReply).toHaveBeenCalledWith("task-1", {
       intent: "ask_caller",
+      expectedCallerMessageId: "message-1",
       text: "Which region?",
     });
     expect(context.replyIntentCommitted).toBe(true);
@@ -269,6 +276,7 @@ describe("a2aTools", () => {
       await completion;
       expect(identity.a2aReply).toHaveBeenCalledWith("task-1", {
         intent: "complete",
+        expectedCallerMessageId: "message-1",
         text: "Final answer.",
       });
     } finally {
@@ -358,6 +366,7 @@ describe("a2aTools", () => {
 
     expect(result).toContain("ask_caller");
     expect(identity.a2aReply).toHaveBeenCalledWith("task-cross-process", {
+      expectedCallerMessageId: "message-cross-process",
       intent: "ask_caller",
       text: "Which region?",
     });

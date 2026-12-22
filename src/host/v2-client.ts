@@ -73,12 +73,24 @@ export function createV2Host(connection: V2Connection, config: ResolvedConfig): 
         const body = args.body;
         await hello(directory);
         const id = body.messageID ?? `msg_${randomUUID()}`;
-        await client
+        const prepared = await client
           .rpc(InkboxHost)
           .prepare(
-            { sessionID, messageID: id, system: body.system, tools: body.tools },
+            {
+              sessionID,
+              messageID: id,
+              system: body.system,
+              tools: body.tools,
+              ...(body.background ? { background: body.background, requiresBackground: true } : {}),
+            },
             { location: { directory } },
-          );
+          )
+          .catch((error) => {
+            if (body.background) throw new Error("OpenCode conversation preparation failed.");
+            throw error;
+          });
+        if (body.background && !prepared.backgroundReady)
+          throw new Error("OpenCode conversation context unavailable.");
         const agent =
           body.agent ??
           (await client.agent.list({ location: { directory } })).data.find(

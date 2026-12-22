@@ -8,6 +8,7 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
+    "./conversation": "./dist/conversation.js",
     "./v2": {
       "types": "./dist/v2.d.ts",
       "import": "./dist/v2.js"
@@ -64,7 +65,7 @@
     "opencode": ">=1.17.18 <2.0.0 || >=2.0.26 <2.1.0"
   },
   "dependencies": {
-    "@inkbox/sdk": ">=0.7.54 <1.0.0",
+    "@inkbox/sdk": ">=0.7.63 <1.0.0",
     "@opencode-ai/sdk": ">=1.17.18 <1.19.0",
     "@opencode/client": "2.0.26",
     "@opencode/plugin": "2.0.26",

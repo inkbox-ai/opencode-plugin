@@ -1,5 +1,11 @@
 import { MODEL_REFUSAL_REPLIES } from "@inkbox/sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../../src/a2a-guard.js", async (original) => ({
+  ...(await original<typeof import("../../src/a2a-guard.js")>()),
+  requireGuardedReplies: vi.fn(async () => {}),
+}));
+
 import { promoteAfterSend, recordBeforeSend } from "../../src/a2a-delegations.js";
 import {
   clearA2AProgressDrain,
@@ -111,6 +117,130 @@ describe("createA2AHandler", () => {
     vi.useRealTimers();
   });
 
+  it.each(["current", "completed", "incomplete"])(
+    "rechecks the %s task after acknowledgement conflicts before deciding to dispatch",
+    async (outcome) => {
+      vi.useFakeTimers();
+      const state = createStateStore(
+        `${process.env.TMPDIR ?? "/tmp"}/opencode-a2a-${crypto.randomUUID()}`,
+      );
+      const sessions = abortableA2ARun();
+      const conflict = Object.assign(new Error("replay key busy"), { statusCode: 409 });
+      const a2aReply = vi
+        .fn()
+        .mockRejectedValueOnce(conflict)
+        .mockRejectedValueOnce(conflict)
+        .mockResolvedValue({ state: "working" });
+      let incomplete = outcome === "incomplete";
+      const a2aTask = vi.fn(async () => {
+        if (incomplete && a2aReply.mock.calls.length) {
+          incomplete = false;
+          return { ...taskSnapshot(), messages: [] };
+        }
+        return taskSnapshot({
+          state: outcome === "completed" && a2aReply.mock.calls.length ? "completed" : "submitted",
+        });
+      });
+      const handler = createA2AHandler({
+        inkbox: { getIdentity: async () => ({ id: "identity-1", a2aTask, a2aReply }) } as any,
+        sessions: sessions as any,
+        state,
+        logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      });
+      try {
+        await handler.handle(event());
+        expect((state.read().a2aTasks as any)["task-1:message-1"].state).toBe("queued");
+        await vi.advanceTimersByTimeAsync(5100);
+        expect(sessions.runA2A).not.toHaveBeenCalled();
+        if (outcome === "completed") {
+          expect(a2aReply).toHaveBeenCalledTimes(1);
+          expect((state.read().a2aTasks as any)["task-1:message-1"].state).toBe("finalized");
+          return;
+        }
+        if (outcome === "incomplete") {
+          expect(a2aReply).toHaveBeenCalledTimes(1);
+          await vi.advanceTimersByTimeAsync(5100);
+          expect(a2aReply).toHaveBeenCalledTimes(2);
+          await vi.advanceTimersByTimeAsync(5000);
+          expect(sessions.runA2A).not.toHaveBeenCalled();
+        }
+        await vi.advanceTimersByTimeAsync(5100);
+        await handler.handle(event());
+        expect(a2aReply).toHaveBeenCalledTimes(3);
+        const first = a2aReply.mock.calls[0][1];
+        expect(first.expectedCallerMessageId).toBe("message-1");
+        expect(first.messageId).toBeTruthy();
+        expect(a2aReply.mock.calls[1][1]).toEqual(first);
+        expect(a2aReply.mock.calls[2][1]).toEqual(first);
+        expect(sessions.runA2A).toHaveBeenCalledTimes(1);
+      } finally {
+        await sessions.abortA2A();
+        await handler.close();
+      }
+    },
+  );
+
+  it.each([409, 503])(
+    "retires superseded callers after HTTP %i without borrowing the next acknowledgement",
+    async (statusCode) => {
+      vi.useFakeTimers();
+      let corrected = false;
+      const a2aReply = vi.fn(async (_task, opts) => {
+        if (opts.expectedCallerMessageId === "message-1") {
+          corrected = true;
+          throw Object.assign(new Error("caller changed"), { statusCode });
+        }
+        return { state: "working" };
+      });
+      const a2aTask = async () =>
+        corrected
+          ? taskSnapshot({
+              state: "working",
+              messages: [
+                { role: "caller", messageId: "message-2", parts: [{ text: "Corrected" }] },
+              ],
+            })
+          : taskSnapshot();
+      const sessions = abortableA2ARun();
+      const handler = createA2AHandler({
+        inkbox: { getIdentity: async () => ({ id: "identity-1", a2aTask, a2aReply }) } as any,
+        sessions: sessions as any,
+        state: createStateStore(
+          `${process.env.TMPDIR ?? "/tmp"}/opencode-a2a-${crypto.randomUUID()}`,
+        ),
+        logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      });
+      await handler.handle(event());
+      const correction = event();
+      correction.eventType = "a2a.task.message";
+      correction.body.id = "evt-2";
+      correction.body.data.message_id = "message-2";
+      await handler.handle(correction);
+      await vi.advanceTimersByTimeAsync(5100);
+      const order = sessions.runA2A.mock.calls.map((args) => args[2]?.messageId);
+      await sessions.abortA2A();
+      await handler.close();
+      expect(order).toEqual(["message-2"]);
+    },
+  );
+
+  it("refuses A2A admission before acknowledgement on an older SDK", async () => {
+    const { requireGuardedReplies, upgradeMessage } = await import("../../src/a2a-guard.js");
+    vi.mocked(requireGuardedReplies).mockRejectedValueOnce(new Error(upgradeMessage));
+    const a2aReply = vi.fn();
+    const handler = createA2AHandler({
+      inkbox: { getIdentity: async () => ({ a2aTask: vi.fn(), a2aReply }) } as any,
+      sessions: abortableA2ARun() as any,
+      state: createStateStore(
+        `${process.env.TMPDIR ?? "/tmp"}/opencode-a2a-${crypto.randomUUID()}`,
+      ),
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    });
+    await expect(handler.handle(event())).rejects.toThrow(/Upgrade the SDK/);
+    expect(a2aReply).not.toHaveBeenCalled();
+    await handler.close();
+  });
+
   it("uses the exact configured cadence in the immediate acknowledgement", async () => {
     const a2aReply = vi.fn(async () => ({ state: "working" }));
     const state = createStateStore(
@@ -135,6 +265,8 @@ describe("createA2AHandler", () => {
 
     expect(a2aReply).toHaveBeenCalledWith("task-1", {
       intent: "progress",
+      expectedCallerMessageId: "message-1",
+      messageId: expect.stringMatching(/^[a-f0-9]{64}$/),
       text: "Task task-1 received. Work is queued and starting. Expect progress updates about every 1 minute.",
     });
     expect((state.read().a2aProgress as any)["task-1"].acknowledgementDelivered).toBe(true);
@@ -243,6 +375,8 @@ describe("createA2AHandler", () => {
 
     expect(a2aReply).toHaveBeenCalledWith("task-1", {
       intent: "progress",
+      expectedCallerMessageId: "message-1",
+      messageId: expect.stringMatching(/^[a-f0-9]{64}$/),
       text: receipt,
     });
     await handler.close();
@@ -583,6 +717,8 @@ describe("createA2AHandler", () => {
 
     expect(a2aReply).toHaveBeenCalledWith("task-1", {
       intent: "progress",
+      expectedCallerMessageId: "message-1",
+      messageId: expect.stringMatching(/^[a-f0-9]{64}$/),
       text: pending,
     });
     expect(summarizeA2AProgress).not.toHaveBeenCalled();
@@ -1152,6 +1288,7 @@ describe("createA2AHandler", () => {
     });
 
     await handler.handle(event());
+    await vi.waitFor(() => expect(sessions.runA2A).toHaveBeenCalled());
     taskState = "completed";
     await vi.advanceTimersByTimeAsync(1_000);
     await vi.waitFor(() => expect(clearIntervalSpy).toHaveBeenCalled());
@@ -1643,6 +1780,7 @@ describe("createA2AHandler", () => {
     await vi.waitFor(() => {
       expect(a2aReply).toHaveBeenCalledWith("task-1", {
         intent: "complete",
+        expectedCallerMessageId: "message-1",
         text: "Completed.",
       });
     });
@@ -1688,6 +1826,7 @@ describe("createA2AHandler", () => {
     );
     expect(a2aReply).toHaveBeenCalledWith("task-1", {
       intent: "fail",
+      expectedCallerMessageId: "message-1",
       text: "The agent run failed before producing a result.",
     });
     expect(JSON.stringify(a2aReply.mock.calls)).not.toContain("secret detail");
@@ -1730,6 +1869,7 @@ describe("createA2AHandler", () => {
     );
     expect(a2aReply).toHaveBeenCalledWith("task-1", {
       intent: "fail",
+      expectedCallerMessageId: "message-1",
       text: MODEL_REFUSAL_REPLIES.spending_limit_reached,
     });
     await handler.close();
