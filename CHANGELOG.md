@@ -8,6 +8,8 @@
 
 ### Fixed
 
+- Recheck the current caller after an acknowledgement conflict so a busy replay key cannot silently drop an incoming task.
+
 - Bound the policy handshake to five seconds, retry a dropped connection once and log successful recovery.
 
 ## 0.2.33 (unreleased)

@@ -472,8 +472,9 @@ inbound events. What it does:
   `gateway.a2aProgressIntervalSeconds` or
   `INKBOX_A2A_PROGRESS_INTERVAL_SECONDS`; use `0` to disable periodic updates.
   Progress stays in task history and does not start a separate requester turn.
-  Serving inbound tasks requires an SDK with caller guards and stable progress
-  message IDs. Upgrade the SDK if task admission reports missing support.
+  Serving inbound tasks requires `@inkbox/sdk` 0.7.63 or later with caller
+  guards and stable progress message IDs. If you receive tasks, keep your
+  existing plugin installed until the compatible SDK is available.
 - **Computer events** (`computer.created`, `started`, `stopped`, `paused`,
   `resumed`, `failed`, `deleted`) for the identity's computers, from a webhook
   subscription or a hosted agent trigger, run in one session per computer,
@@ -560,7 +561,7 @@ On compatible hosted installations, OpenCode V2 can use recent conversation hist
 
 An isolated turn can use only the tools available for that delivery. For an incoming agent task, it can read that task and send a worker reply. It cannot start a new task.
 
-Conversation deliveries require an Inkbox SDK with the `@inkbox/sdk/conversation` entry point. Existing deliveries without conversation context continue to work with the current dependency.
+Conversation deliveries require an Inkbox SDK with the `@inkbox/sdk/conversation` entry point. On managed hosts, deploy the conversation-context API before upgrading this plugin. Incoming A2A turns refresh their authorization through that endpoint even when the original event has no conversation history.
 
 ## Development
 

@@ -513,10 +513,18 @@ export function createA2AHandler(deps: {
       // Revalidate even on a cache hit and after a retry delay.
       if (!data.message_id || !authoritativeA2AData(task, data)) {
         if (hosted) throw new BackgroundUnavailable("revoked");
-        if (TURN_STOPPED.has(normalizedState(task.state))) return false;
-        throw new SupersededCaller();
+        const caller = authoritativeCallerMessage(task);
+        if (
+          TURN_ACTIVE.has(normalizedState(task?.state)) &&
+          caller?.taskId === data.task_id &&
+          caller.contextId === data.context_id &&
+          data.message_id &&
+          caller.messageId !== data.message_id
+        ) {
+          throw new SupersededCaller();
+        }
+        return false;
       }
-      if (TURN_STOPPED.has(normalizedState(task.state))) return false;
       if (closing || settlingTasks.has(data.task_id)) return false;
       if (progress.acknowledgementDelivered) return true;
       if (workerTexts(task).includes(progress.acknowledgementText)) {
@@ -533,8 +541,8 @@ export function createA2AHandler(deps: {
           messageId: progressId(data.task_id, data.message_id, progress.acknowledgementText),
         });
       } catch (error) {
-        if (!hosted && (error as { statusCode?: number } | null)?.statusCode === 409)
-          throw new SupersededCaller();
+        // A 409 can also mean a busy replay key. Keep the original progress ID
+        // and re-read the task before retrying, just as for a lost response.
         deps.logger.warn("a2a.acknowledgement_failed", {
           taskId: data.task_id,
           error: String(error),
@@ -932,6 +940,7 @@ export function createA2AHandler(deps: {
       if (initialAcknowledgementDelayMs > 0) {
         await waitForRetry(taskId, initialAcknowledgementDelayMs);
       }
+      let retryDelay = RETRY_MS;
       while (!closing) {
         try {
           if (await ensureAcknowledgement(data)) break;
@@ -953,7 +962,9 @@ export function createA2AHandler(deps: {
         } catch (error) {
           deps.logger.warn("a2a.task_state_retry_failed", { taskId, error: String(error) });
         }
-        await waitForRetry(taskId, RETRY_MS);
+        await waitForRetry(taskId, retryDelay);
+        // Persistent conflicts (for example the task message limit) can outlive a lock.
+        retryDelay = Math.min(60_000, retryDelay * 2);
       }
       if (closing) return;
       ensureProgressSupervisor(taskId);
@@ -1261,9 +1272,7 @@ export function createA2AHandler(deps: {
         typeof id.iterA2ATasks !== "function" ||
         typeof id.a2aReply !== "function"
       ) {
-        deps.logger.warn("a2a.sdk_upgrade_required", {
-          requiredVersion: "0.5.9",
-        });
+        deps.logger.warn("a2a.sdk_upgrade_required", { message: upgradeMessage });
         return;
       }
       try {

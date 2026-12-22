@@ -101,6 +101,7 @@ jobs:
             @opencode-ai/sdk@1.17.18 @opencode-ai/plugin@1.17.18
           bash "$GITHUB_WORKSPACE/tests/ci/npm_with_retry.sh" install -g "opencode-ai@$HOST_VERSION"
 
+      - run: pnpm build
       - uses: ./.github/actions/guarded-replies
 
       - name: Boot the AUT gateway

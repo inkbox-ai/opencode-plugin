@@ -117,6 +117,69 @@ describe("createA2AHandler", () => {
     vi.useRealTimers();
   });
 
+  it.each(["current", "completed", "incomplete"])(
+    "rechecks the %s task after acknowledgement conflicts before deciding to dispatch",
+    async (outcome) => {
+      vi.useFakeTimers();
+      const state = createStateStore(
+        `${process.env.TMPDIR ?? "/tmp"}/opencode-a2a-${crypto.randomUUID()}`,
+      );
+      const sessions = abortableA2ARun();
+      const conflict = Object.assign(new Error("replay key busy"), { statusCode: 409 });
+      const a2aReply = vi
+        .fn()
+        .mockRejectedValueOnce(conflict)
+        .mockRejectedValueOnce(conflict)
+        .mockResolvedValue({ state: "working" });
+      let incomplete = outcome === "incomplete";
+      const a2aTask = vi.fn(async () => {
+        if (incomplete && a2aReply.mock.calls.length) {
+          incomplete = false;
+          return { ...taskSnapshot(), messages: [] };
+        }
+        return taskSnapshot({
+          state: outcome === "completed" && a2aReply.mock.calls.length ? "completed" : "submitted",
+        });
+      });
+      const handler = createA2AHandler({
+        inkbox: { getIdentity: async () => ({ id: "identity-1", a2aTask, a2aReply }) } as any,
+        sessions: sessions as any,
+        state,
+        logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      });
+      try {
+        await handler.handle(event());
+        expect((state.read().a2aTasks as any)["task-1:message-1"].state).toBe("queued");
+        await vi.advanceTimersByTimeAsync(5100);
+        expect(sessions.runA2A).not.toHaveBeenCalled();
+        if (outcome === "completed") {
+          expect(a2aReply).toHaveBeenCalledTimes(1);
+          expect((state.read().a2aTasks as any)["task-1:message-1"].state).toBe("finalized");
+          return;
+        }
+        if (outcome === "incomplete") {
+          expect(a2aReply).toHaveBeenCalledTimes(1);
+          await vi.advanceTimersByTimeAsync(5100);
+          expect(a2aReply).toHaveBeenCalledTimes(2);
+          await vi.advanceTimersByTimeAsync(5000);
+          expect(sessions.runA2A).not.toHaveBeenCalled();
+        }
+        await vi.advanceTimersByTimeAsync(5100);
+        await handler.handle(event());
+        expect(a2aReply).toHaveBeenCalledTimes(3);
+        const first = a2aReply.mock.calls[0][1];
+        expect(first.expectedCallerMessageId).toBe("message-1");
+        expect(first.messageId).toBeTruthy();
+        expect(a2aReply.mock.calls[1][1]).toEqual(first);
+        expect(a2aReply.mock.calls[2][1]).toEqual(first);
+        expect(sessions.runA2A).toHaveBeenCalledTimes(1);
+      } finally {
+        await sessions.abortA2A();
+        await handler.close();
+      }
+    },
+  );
+
   it.each([409, 503])(
     "retires superseded callers after HTTP %i without borrowing the next acknowledgement",
     async (statusCode) => {
