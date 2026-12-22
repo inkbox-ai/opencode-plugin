@@ -337,6 +337,8 @@ function authoritativeCallerMessage(task: any):
   };
 }
 
+class SupersededCaller extends Error {}
+
 function authoritativeA2AData(task: any, expected: A2AEventData): A2AEventData | undefined {
   const state = normalizedState(task?.state);
   if (!TURN_ACTIVE.has(state)) return undefined;
@@ -505,10 +507,15 @@ export function createA2AHandler(deps: {
       let progress = ensureProgressRecord(data);
       if (closing || settlingTasks.has(data.task_id)) return false;
       const hosted = needsHandoff(data);
-      if (!hosted && progress.acknowledgementDelivered) return true;
       const id = await identity();
       const task = await id.a2aTask(data.task_id);
-      if (hosted && !authoritativeA2AData(task, data)) throw new BackgroundUnavailable("revoked");
+      // Acknowledgement progress belongs to the task, not the caller turn.
+      // Revalidate even on a cache hit and after a retry delay.
+      if (!data.message_id || !authoritativeA2AData(task, data)) {
+        if (hosted) throw new BackgroundUnavailable("revoked");
+        if (TURN_STOPPED.has(normalizedState(task.state))) return false;
+        throw new SupersededCaller();
+      }
       if (TURN_STOPPED.has(normalizedState(task.state))) return false;
       if (closing || settlingTasks.has(data.task_id)) return false;
       if (progress.acknowledgementDelivered) return true;
@@ -523,9 +530,11 @@ export function createA2AHandler(deps: {
           intent: "progress",
           text: progress.acknowledgementText,
           expectedCallerMessageId: data.message_id,
-          messageId: progressId(data.task_id, data.message_id!, progress.acknowledgementText),
+          messageId: progressId(data.task_id, data.message_id, progress.acknowledgementText),
         });
       } catch (error) {
+        if (!hosted && (error as { statusCode?: number } | null)?.statusCode === 409)
+          throw new SupersededCaller();
         deps.logger.warn("a2a.acknowledgement_failed", {
           taskId: data.task_id,
           error: String(error),
@@ -927,6 +936,7 @@ export function createA2AHandler(deps: {
         try {
           if (await ensureAcknowledgement(data)) break;
         } catch (error) {
+          if (error instanceof SupersededCaller) return persist(deps.state, key, data, "finalized");
           deps.logger.warn("a2a.acknowledgement_retry_failed", {
             taskId,
             error: String(error),
@@ -1095,6 +1105,7 @@ export function createA2AHandler(deps: {
       try {
         acknowledged = await ensureAcknowledgement(data);
       } catch (error) {
+        if (error instanceof SupersededCaller) return persist(deps.state, key, data, "finalized");
         deps.logger.warn("a2a.acknowledgement_attempt_failed", {
           taskId: data.task_id,
           error: String(error),

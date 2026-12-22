@@ -117,6 +117,50 @@ describe("createA2AHandler", () => {
     vi.useRealTimers();
   });
 
+  it.each([409, 503])(
+    "retires superseded callers after HTTP %i without borrowing the next acknowledgement",
+    async (statusCode) => {
+      vi.useFakeTimers();
+      let corrected = false;
+      const a2aReply = vi.fn(async (_task, opts) => {
+        if (opts.expectedCallerMessageId === "message-1") {
+          corrected = true;
+          throw Object.assign(new Error("caller changed"), { statusCode });
+        }
+        return { state: "working" };
+      });
+      const a2aTask = async () =>
+        corrected
+          ? taskSnapshot({
+              state: "working",
+              messages: [
+                { role: "caller", messageId: "message-2", parts: [{ text: "Corrected" }] },
+              ],
+            })
+          : taskSnapshot();
+      const sessions = abortableA2ARun();
+      const handler = createA2AHandler({
+        inkbox: { getIdentity: async () => ({ id: "identity-1", a2aTask, a2aReply }) } as any,
+        sessions: sessions as any,
+        state: createStateStore(
+          `${process.env.TMPDIR ?? "/tmp"}/opencode-a2a-${crypto.randomUUID()}`,
+        ),
+        logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      });
+      await handler.handle(event());
+      const correction = event();
+      correction.eventType = "a2a.task.message";
+      correction.body.id = "evt-2";
+      correction.body.data.message_id = "message-2";
+      await handler.handle(correction);
+      await vi.advanceTimersByTimeAsync(5100);
+      const order = sessions.runA2A.mock.calls.map((args) => args[2]?.messageId);
+      await sessions.abortA2A();
+      await handler.close();
+      expect(order).toEqual(["message-2"]);
+    },
+  );
+
   it("refuses A2A admission before acknowledgement on an older SDK", async () => {
     const { requireGuardedReplies, upgradeMessage } = await import("../../src/a2a-guard.js");
     vi.mocked(requireGuardedReplies).mockRejectedValueOnce(new Error(upgradeMessage));
@@ -1181,6 +1225,7 @@ describe("createA2AHandler", () => {
     });
 
     await handler.handle(event());
+    await vi.waitFor(() => expect(sessions.runA2A).toHaveBeenCalled());
     taskState = "completed";
     await vi.advanceTimersByTimeAsync(1_000);
     await vi.waitFor(() => expect(clearIntervalSpy).toHaveBeenCalled());
