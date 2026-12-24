@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.35 (unreleased)
+
+- Keep the original reply address for reminders scheduled from a direct email. Keep model selection separate across concurrent sessions.
+
 ## 0.2.34 (unreleased)
 
 ### Added
