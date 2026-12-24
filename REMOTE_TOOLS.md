@@ -46,3 +46,17 @@ OpenCode V1 requires 1.17.18 or newer because earlier versions do not provide a 
 plugin approval API. V2 supports 2.0.26 through 2.0.x. Source builds use pnpm 10 and the published SDK
 version in `pnpm-lock.yaml`. The plugin requires Inkbox SDK 0.7.63 or newer.
 Packed native tests use synthetic model and MCP services and do not establish live account availability.
+
+## Schedules from direct email
+
+When a hosted Persistent agent creates a schedule from direct email, the plugin
+adds the original Inkbox message ID and resolved reply address to the saved
+prompt. Anyone with permission to view the schedule can read those values.
+For “email me”, describe the target as “the original requester”. Keep explicit
+third-party recipients unchanged. A task without delivery instructions stays silent.
+
+The address is a hint. A scheduled reply still requires current access to the
+original message and a matching destination. If the source is ambiguous,
+unavailable or too large to fit, the plugin preserves the task and warns the
+agent to clarify the recipient. Replacing a schedule's prompt replaces its
+context too.

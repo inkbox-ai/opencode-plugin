@@ -19,6 +19,7 @@ export type HostClient = {
   event: Pick<OpencodeClient["event"], "subscribe">;
   postSessionIdPermissionsPermissionId: OpencodeClient["postSessionIdPermissionsPermissionId"];
   protocol?: 2;
+  releaseModel?(sessionID: string, messageID: string, directory: string): Promise<unknown>;
   permissionInventory?(directory: string, signal: AbortSignal): Promise<unknown[]>;
   ready?(directory: string): Promise<void>;
 };

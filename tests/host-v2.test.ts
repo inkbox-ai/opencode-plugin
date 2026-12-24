@@ -522,6 +522,7 @@ describe("V2 policy handshake", () => {
     const host = vi.spyOn(hostModule, "createV2Host");
     let before!: (event: any) => Promise<void>;
     let context!: (event: any) => Promise<void>;
+    let http!: (event: any) => Promise<void>;
     await plugin.setup({
       options: {},
       location: { directory: "/fixture" },
@@ -550,6 +551,7 @@ describe("V2 policy handshake", () => {
         get: async () => ({ metadata: { inkboxHost: 1 }, location: { directory: "/fixture" } }),
         hook: async (name: string, fn: typeof context) => {
           if (name === "context") context = fn;
+          if (name === "http.request") http = fn;
         },
       },
       rpc: {
@@ -574,9 +576,41 @@ describe("V2 policy handshake", () => {
       before,
       checked,
       methods,
+      http,
       prepare: () => context(event),
     };
   }
+
+  it("isolates model keys by session and retires only the matching message", async () => {
+    const f = await fixture(true);
+    const baseURL = "http://127.0.0.1:9012/v1";
+    const modelAccess = {
+      key: "synthetic-turn",
+      baseURL,
+      providerID: "turn-openai",
+      modelID: "gpt",
+    };
+    const policy = { sessionID: "ses_1", messageID: "msg_1" };
+    await f.methods.prepare({ ...policy, modelAccess });
+    expect(JSON.stringify(f.set.mock.calls)).not.toContain(modelAccess.key);
+    const request = async (sessionID = policy.sessionID, url = baseURL, id = "gpt") => {
+      const event = {
+        sessionID,
+        model: { providerID: modelAccess.providerID, id },
+        request: new Request(`${url}/responses`),
+      };
+      await f.http(event);
+      return event.request.headers.get("authorization");
+    };
+    await expect(request()).resolves.toBe("Bearer synthetic-turn");
+    await expect(request("ses_2")).resolves.toBeNull();
+    await expect(request("ses_1", "http://127.0.0.1:9023/v1")).rejects.toThrow("Unapproved");
+    await expect(request("ses_1", baseURL, "other")).rejects.toThrow("Unapproved");
+    await f.methods.releaseModel({ ...policy, messageID: "older" });
+    await expect(request()).resolves.toBe("Bearer synthetic-turn");
+    await f.methods.releaseModel(policy);
+    await expect(request()).resolves.toBeNull();
+  });
 
   it("passes temporary context once per request without recording it in the message policy", async () => {
     const f = await fixture(true);
