@@ -81,12 +81,14 @@ export function createV2Host(connection: V2Connection, config: ResolvedConfig): 
               messageID: id,
               system: body.system,
               tools: body.tools,
+              ...(args.modelAccess && { modelAccess: args.modelAccess }),
               ...(body.background ? { background: body.background, requiresBackground: true } : {}),
             },
             { location: { directory } },
           )
           .catch((error) => {
-            if (body.background) throw new Error("OpenCode conversation preparation failed.");
+            if (args.modelAccess || body.background)
+              throw new Error("OpenCode conversation preparation failed.");
             throw error;
           });
         if (body.background && !prepared.backgroundReady)
@@ -121,6 +123,15 @@ export function createV2Host(connection: V2Connection, config: ResolvedConfig): 
     );
   const host = {
     protocol: 2 as const,
+    releaseModel: (sessionID: string, messageID: string, directory: string) =>
+      call((client) =>
+        client
+          .rpc(InkboxHost)
+          .releaseModel(
+            { sessionID, messageID },
+            { location: { directory }, signal: AbortSignal.timeout(5000) },
+          ),
+      ),
     ready: async (directory: string) => {
       const state = createStateStore();
       const probe = randomUUID();

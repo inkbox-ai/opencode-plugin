@@ -12,7 +12,7 @@ import { requestApproval } from "./host/v2-approval.js";
 import { createV2Host } from "./host/v2-client.js";
 import { createV2Connection, type V2Client, type V2Connection } from "./host/v2-connection.js";
 import { projectHistory, readHistory } from "./host/v2-history.js";
-import { configurationKey, InkboxHost, TurnPolicy } from "./host/v2-rpc.js";
+import { configurationKey, InkboxHost, type ModelAccess, TurnPolicy } from "./host/v2-rpc.js";
 import { RemoteTools } from "./remote-tools.js";
 import { registerTools } from "./tools/index.js";
 import { createVaultRuntime } from "./vault.js";
@@ -142,6 +142,10 @@ export default Plugin.define({
       string,
       { messageID: string; reference: string; sessionKey: string }
     >();
+    // The gateway releases access only after owned producers have settled.
+    // A restart drops these credentials. The turn providers have no usable
+    // fallback key and must never inherit the event provider's credential.
+    const access = new Map<string, ModelAccess & { messageID: string }>();
     const inserted = new WeakSet<object>();
     await ctx.rpc.register(InkboxHost, {
       hello: async () => {
@@ -155,7 +159,11 @@ export default Plugin.define({
           tools: (await ctx.tool.list()).map((t) => t.id),
         };
       },
-      prepare: async ({ background, ...policy }) => {
+      releaseModel: async ({ sessionID, messageID }) => {
+        if (access.get(sessionID)?.messageID === messageID) access.delete(sessionID);
+        return {};
+      },
+      prepare: async ({ background, modelAccess, ...policy }) => {
         if (Boolean(background) !== Boolean(policy.requiresBackground))
           throw new Error("Incomplete conversation context.");
         const session = await ctx.session.get({ sessionID: policy.sessionID });
@@ -172,6 +180,11 @@ export default Plugin.define({
           });
         // One active message per session. A tool loop can make several
         // model requests, each with a freshly assembled system prompt.
+        access.delete(policy.sessionID);
+        if (modelAccess) {
+          if (access.size >= 128) throw new Error("Model access capacity reached.");
+          access.set(policy.sessionID, { ...modelAccess, messageID: policy.messageID });
+        }
         backgrounds.delete(policy.sessionID);
         if (background) {
           backgrounds.set(policy.sessionID, { messageID: policy.messageID, ...background });
@@ -179,6 +192,24 @@ export default Plugin.define({
         }
         return { ready: true as const, backgroundReady: Boolean(background) };
       },
+    });
+    await ctx.session.hook("http.request", async (event) => {
+      const grant = access.get(event.sessionID);
+      if (!grant) return;
+      const url = new URL(event.request.url);
+      if (
+        grant.providerID !== event.model.providerID ||
+        grant.modelID !== event.model.id ||
+        `${url.origin}/v1` !== grant.baseURL ||
+        !["/v1/responses", "/v1/messages", "/v1/chat/completions"].includes(url.pathname)
+      )
+        throw new Error("Unapproved model request.");
+      const headers = new Headers(event.request.headers);
+      headers.delete("authorization");
+      headers.delete("x-api-key");
+      if (url.pathname === "/v1/messages") headers.set("x-api-key", grant.key);
+      else headers.set("authorization", `Bearer ${grant.key}`);
+      event.request = new Request(event.request, { headers, redirect: "error" });
     });
     await ctx.session.hook("prompt", async (event) => {
       if (event.metadata?.inkboxHost !== 1) return;
