@@ -208,9 +208,12 @@ export class RemoteTools {
       },
       inkbox_reply_current: {
         description:
-          "Send the final text reply to the admitted incoming email or direct SMS. The destination comes from that message. Use ordinary tools for progress or unrelated messages.",
-        args: { text: z.string().min(1).max(12000) },
-        execute: async (args: { text: string }, context) => {
+          "Send the final text reply to the admitted incoming email or direct SMS. Email defaults to reply-all including CC. For a sender-only answer use audience=sender. Do not send a separate confirmation. Use ordinary tools for progress or unrelated messages.",
+        args: {
+          text: z.string().min(1).max(12000),
+          audience: z.enum(["all", "sender"]).optional(),
+        },
+        execute: async (args: { text: string; audience?: string }, context) => {
           const source = await this.binding(context);
           const catalog = await this.catalog(context, source);
           if (!source.turn || !catalog.remote)
@@ -228,6 +231,7 @@ export class RemoteTools {
                 journalPath: path,
                 beforeSubmit: submitted,
               }),
+            args.audience,
           );
           return this.result(result);
         },
