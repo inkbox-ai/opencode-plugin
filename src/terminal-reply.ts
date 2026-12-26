@@ -93,9 +93,12 @@ export async function sendTerminalReply(
       !original.replyAllRecipients
     )
       throw new Error("The original email reply destination is unavailable");
-    if (senderOnly && !original.fromAddress?.trim())
-      throw new Error("The original sender is unavailable");
-    to = senderOnly ? [original.fromAddress] : original.replyAllRecipients.to;
+    if (
+      senderOnly &&
+      (original.replyAllRecipients.to.length !== 1 || !original.replyAllRecipients.to[0]?.trim())
+    )
+      throw new Error("The original reply address is unavailable");
+    to = original.replyAllRecipients.to;
     cc = senderOnly ? [] : original.replyAllRecipients.cc;
     name = "inkbox_email_reply";
     args = {

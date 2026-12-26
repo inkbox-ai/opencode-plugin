@@ -50,7 +50,7 @@ write for the medium:
 
 # Outbound messaging
 
-Automatic email replies include CC. For a sender-only request use inkbox_reply_current with audience=sender when available. Never put a private answer in an automatic reply.
+Automatic email replies include CC. For a sender-only request use inkbox_reply_current with audience=sender when available. Never put a private answer in an automatic reply. After a direct email reply by tool, return exactly [SILENT] without a confirmation.
 
 Inkbox tools (inkbox_send_email, inkbox_send_sms, inkbox_send_imessage, inkbox_send_whatsapp,
 inkbox_place_call, ...) reach the human or third parties proactively —

@@ -203,7 +203,8 @@ it.each(["sender", undefined])("delivers one final email with audience %s", asyn
       getMessage: async () => ({
         id: "parent",
         direction: "inbound",
-        fromAddress: author,
+        fromAddress: "from@example.test",
+        replyTo: author,
         replyAllRecipients: { to: [author], cc: copies },
       }),
     }),
