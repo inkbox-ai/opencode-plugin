@@ -191,3 +191,118 @@ it("submits terminal SMS through the real SDK schema and durable continuation", 
   expect(calls[0].arguments).toEqual({ to: ["+15550000001"], text: "Done" });
   expect(calls[1].requestState).toBe("prepared");
 });
+
+it.each(["sender", undefined])("delivers one final email with audience %s", async (audience) => {
+  const { remote, runtime, event, stateDir } = await setup();
+  Object.assign(event, { replyTarget: { channel: "email", messageId: "parent" } });
+  const author = "author@example.test";
+  const copies = ["copy@example.test"];
+  Object.assign(runtime, {
+    getIdentity: async () => ({
+      id: "synthetic",
+      getMessage: async () => ({
+        id: "parent",
+        direction: "inbound",
+        fromAddress: "from@example.test",
+        replyTo: author,
+        replyAllRecipients: { to: [author], cc: copies },
+      }),
+    }),
+  });
+  const cc = audience === "sender" ? [] : copies;
+  const execute = vi.fn(
+    async (
+      _name: string,
+      args: Record<string, unknown>,
+      _key: string,
+      _path: string,
+      submit: () => void,
+    ) => {
+      await submit();
+      expect(args).toMatchObject({
+        message_id: "parent",
+        reply_all: !audience,
+        approved_recipients: { to: [author], cc, bcc: [] },
+      });
+      return {
+        content: [],
+        structuredContent: {
+          id: "sent",
+          direction: "outbound",
+          to_addresses: [author],
+          cc_addresses: cc,
+        },
+      };
+    },
+  );
+  for (let i = 0; i < 2; i++)
+    await sendTerminalReply(
+      remote,
+      runtime,
+      event,
+      "Done",
+      async () => {},
+      stateDir,
+      execute,
+      audience,
+    );
+  expect(execute).toHaveBeenCalledOnce();
+});
+
+it("renews a rejected private reply and reuses an uncertain attempt", async () => {
+  const { remote, runtime, event, stateDir } = await setup();
+  Object.assign(event, { replyTarget: { channel: "email", messageId: "parent" } });
+  Object.assign(runtime, {
+    getIdentity: async () => ({
+      id: "synthetic",
+      getMessage: async () => ({
+        id: "parent",
+        direction: "inbound",
+        replyAllRecipients: { to: ["sender@example.test"], cc: ["copy@example.test"] },
+      }),
+    }),
+  });
+  const keys: string[] = [];
+  const execute = async (
+    _name: string,
+    _args: Record<string, unknown>,
+    key: string,
+    _path: string,
+    submit: () => void,
+  ) => {
+    await submit();
+    keys.push(key);
+    if (keys.length === 1)
+      return {
+        content: [],
+        isError: true,
+        _meta: { "inkbox/error": { code: "temporarily_unavailable" } },
+      };
+    if (keys.length === 2) throw new Error("timeout");
+    return {
+      content: [],
+      structuredContent: {
+        id: "sent",
+        direction: "outbound",
+        to_addresses: ["sender@example.test"],
+      },
+    };
+  };
+  const send = () =>
+    sendTerminalReply(
+      remote,
+      runtime,
+      event,
+      "Private",
+      async () => {},
+      stateDir,
+      execute,
+      "sender",
+    );
+  await send();
+  expect(await replyState(runtime, event, stateDir)).toBe("withheld");
+  await expect(send()).rejects.toThrow("timeout");
+  await send();
+  expect(keys[0]).not.toBe(keys[1]);
+  expect(keys[1]).toBe(keys[2]);
+});

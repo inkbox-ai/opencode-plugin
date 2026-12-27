@@ -15,7 +15,13 @@ import {
   type ScheduleHints,
   scheduleResult,
 } from "./schedule-requester.js";
-import { sendTerminalReply } from "./terminal-reply.js";
+import {
+  directReply,
+  messageKey,
+  replyJournal,
+  sendTerminalReply,
+  sourceHash,
+} from "./terminal-reply.js";
 
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const aliases: Record<string, string> = {
@@ -222,9 +228,12 @@ export class RemoteTools {
       },
       inkbox_reply_current: {
         description:
-          "Send the final text reply to the admitted incoming email or direct SMS. The destination comes from that message. Use ordinary tools for progress or unrelated messages.",
-        args: { text: z.string().min(1).max(12000) },
-        execute: async (args: { text: string }, context) => {
+          "Send the final text reply to the admitted incoming email or direct SMS. Email defaults to reply-all including CC. For a sender-only answer use audience=sender. Do not send a separate confirmation. Use ordinary tools for progress or unrelated messages.",
+        args: {
+          text: z.string().min(1).max(12000),
+          audience: z.enum(["all", "sender"]).optional(),
+        },
+        execute: async (args: { text: string; audience?: string }, context) => {
           const source = await this.binding(context);
           const catalog = await this.catalog(context, source);
           if (!source.turn || !catalog.remote)
@@ -242,6 +251,7 @@ export class RemoteTools {
                 journalPath: path,
                 beforeSubmit: submitted,
               }),
+            args.audience,
           );
           return this.result(result);
         },
@@ -454,6 +464,27 @@ export class RemoteTools {
       );
     }
     await source.validate();
+    const event = source.turn;
+    if (
+      !options.beforeSubmit &&
+      name === "inkbox_email_reply" &&
+      event?.kind === "normal" &&
+      incoming &&
+      event.replyTarget?.channel === "email" &&
+      event.replyTarget.messageId &&
+      typeof args.message_id === "string" &&
+      messageKey(args.message_id) === messageKey(event.replyTarget.messageId)
+    ) {
+      return directReply(
+        catalog.remote,
+        sourceHash(event),
+        replyJournal(this.home, event),
+        args,
+        operation,
+        source.validate,
+        ctx.abort,
+      );
+    }
     const result = await catalog.remote.call(name, args, {
       ...options,
       callIdentity: options.callIdentity ?? operation,
