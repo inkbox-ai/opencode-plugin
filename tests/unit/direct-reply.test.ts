@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RemoteMcp } from "@inkbox/sdk/remote-mcp";
 import { expect, it, vi } from "vitest";
-import { directReply } from "../../src/terminal-reply.js";
+import { directReply, messageKey } from "../../src/terminal-reply.js";
 
 it("withholds automatic replies after submission and confirms only a successful retry", async () => {
   const home = await mkdtemp(join(tmpdir(), "reply-"));
@@ -57,6 +57,7 @@ it.each([
     true,
   ],
   ["forwarded_api_409", "idempotency_in_progress", false],
+  ["temporarily_unavailable", "Retry later", true],
   ["invalid_arguments", "Invalid reply", true],
   ["forwarded_api_429", "Rate limited", true],
   ["forwarded_api_503", "Unavailable", false],
@@ -111,3 +112,10 @@ it.each([
     }
   },
 );
+
+it("matches alternate UUID spellings without changing opaque IDs", () => {
+  const id = "12345678-aaaa-4bbb-bbbb-123456789abc";
+  expect(messageKey("urn:uuid:" + id)).toBe(messageKey(id.replaceAll("-", "")));
+  expect(messageKey(id.toUpperCase())).toBe(messageKey(id));
+  expect(messageKey("a-b")).not.toBe(messageKey("ab"));
+});

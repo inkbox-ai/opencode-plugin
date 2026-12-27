@@ -1168,7 +1168,7 @@ export function createSessionManager(
       settle(current.id, output);
       return;
     }
-    if (terminal === "accepted") output = SILENT;
+    if (terminal === "accepted" || terminal === "withheld") output = SILENT;
     if (hasExplicitWhatsAppReply(current.replyTarget, deps.state)) output = SILENT;
     if (current.deliver && current.replyTarget && output !== undefined) {
       assertCompanionLocallyAllowed(current);

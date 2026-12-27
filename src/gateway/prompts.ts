@@ -67,7 +67,7 @@ write for the medium:
 
 # Outbound messaging
 
-Automatic email replies include CC. For a sender-only request use inkbox_reply_current with audience=sender when available. Never put a private answer in an automatic reply. A direct inkbox_email_reply to the current message is final. Use a separate send for progress or a separately requested group update. If the private reply tool is unavailable or explicitly rejects a send, use inkbox_send_email only with a verified reply address and no CC or BCC. If unsure, stay silent. Never resend after uncertain delivery. After a direct email reply by tool, return exactly [SILENT] without a confirmation.
+Automatic email replies include CC. For a sender-only request use inkbox_reply_current with audience=sender when available. Never put a private answer in an automatic reply. A direct inkbox_email_reply to the current message is final. Use a separate send for progress or a separately requested group update. If the private reply tool is absent from the tool list or confirms no message was sent, use inkbox_send_email only with a verified reply address and no CC or BCC. If unsure, stay silent. Never resend after uncertain delivery. After a direct email reply by tool, return exactly [SILENT] without a confirmation.
 
 Inkbox tools (inkbox_send_email, inkbox_send_sms, inkbox_send_imessage, inkbox_send_whatsapp,
 inkbox_place_call, ...) reach the human or third parties proactively —

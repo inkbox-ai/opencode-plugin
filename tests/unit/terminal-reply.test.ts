@@ -248,3 +248,61 @@ it.each(["sender", undefined])("delivers one final email with audience %s", asyn
     );
   expect(execute).toHaveBeenCalledOnce();
 });
+
+it("renews a rejected private reply and reuses an uncertain attempt", async () => {
+  const { remote, runtime, event, stateDir } = await setup();
+  Object.assign(event, { replyTarget: { channel: "email", messageId: "parent" } });
+  Object.assign(runtime, {
+    getIdentity: async () => ({
+      id: "synthetic",
+      getMessage: async () => ({
+        id: "parent",
+        direction: "inbound",
+        replyAllRecipients: { to: ["sender@example.test"], cc: ["copy@example.test"] },
+      }),
+    }),
+  });
+  const keys: string[] = [];
+  const execute = async (
+    _name: string,
+    _args: Record<string, unknown>,
+    key: string,
+    _path: string,
+    submit: () => void,
+  ) => {
+    await submit();
+    keys.push(key);
+    if (keys.length === 1)
+      return {
+        content: [],
+        isError: true,
+        _meta: { "inkbox/error": { code: "temporarily_unavailable" } },
+      };
+    if (keys.length === 2) throw new Error("timeout");
+    return {
+      content: [],
+      structuredContent: {
+        id: "sent",
+        direction: "outbound",
+        to_addresses: ["sender@example.test"],
+      },
+    };
+  };
+  const send = () =>
+    sendTerminalReply(
+      remote,
+      runtime,
+      event,
+      "Private",
+      async () => {},
+      stateDir,
+      execute,
+      "sender",
+    );
+  await send();
+  expect(await replyState(runtime, event, stateDir)).toBe("withheld");
+  await expect(send()).rejects.toThrow("timeout");
+  await send();
+  expect(keys[0]).not.toBe(keys[1]);
+  expect(keys[1]).toBe(keys[2]);
+});

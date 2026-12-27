@@ -9,7 +9,13 @@ import { assertHostedToolAllowed } from "./gateway/hosted-call-registry.js";
 import { createStateStore, type DurableTurn, gatewayHome } from "./gateway/state.js";
 import type { HostClient } from "./host/types.js";
 import { approveOutbound, checkOutboundRecipients } from "./permissions.js";
-import { directReply, replyJournal, sendTerminalReply, sourceHash } from "./terminal-reply.js";
+import {
+  directReply,
+  messageKey,
+  replyJournal,
+  sendTerminalReply,
+  sourceHash,
+} from "./terminal-reply.js";
 
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const aliases: Record<string, string> = {
@@ -418,7 +424,7 @@ export class RemoteTools {
       event.replyTarget?.channel === "email" &&
       event.replyTarget.messageId &&
       typeof args.message_id === "string" &&
-      args.message_id.toLowerCase() === event.replyTarget.messageId.toLowerCase()
+      messageKey(args.message_id) === messageKey(event.replyTarget.messageId)
     ) {
       return directReply(
         catalog.remote,
