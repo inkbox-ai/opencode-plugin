@@ -46,3 +46,19 @@ OpenCode V1 requires 1.17.18 or newer because earlier versions do not provide a 
 plugin approval API. V2 supports 2.0.26 through 2.0.x. Source builds use pnpm 10 and the published SDK
 version in `pnpm-lock.yaml`. The plugin requires Inkbox SDK 0.7.63 or newer.
 Packed native tests use synthetic model and MCP services and do not establish live account availability.
+
+### Choosing an email audience
+
+For a final email answer, use `inkbox_reply_current` with
+`{"text":"Thanks","audience":"sender"}` to use only the sender's reply address (including Reply-To).
+Omitting `audience` or choosing `"all"` keeps reply-all. Reuse the same text
+and audience on retry. Do not follow a final send with a separate confirmation.
+
+A direct `inkbox_email_reply` to this message also counts as final. If the request
+was submitted but delivery is uncertain, the automatic reply is withheld.
+Use a separate send for progress updates or unrelated messages.
+
+If a reply is explicitly rejected for a recipient mismatch, correct the recipients
+and retry. A rejected sender-only reply never becomes an automatic group reply.
+If delivery is uncertain, check the sent messages before taking further action.
+Retry state can expire. Never start a new send to resolve an unknown outcome. An earlier accepted reply never sends a second body.
