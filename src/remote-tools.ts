@@ -9,7 +9,7 @@ import { assertHostedToolAllowed } from "./gateway/hosted-call-registry.js";
 import { createStateStore, type DurableTurn, gatewayHome } from "./gateway/state.js";
 import type { HostClient } from "./host/types.js";
 import { approveOutbound, checkOutboundRecipients } from "./permissions.js";
-import { directReply, sourceHash, replyJournal, sendTerminalReply } from "./terminal-reply.js";
+import { directReply, replyJournal, sendTerminalReply, sourceHash } from "./terminal-reply.js";
 
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const aliases: Record<string, string> = {
@@ -410,10 +410,25 @@ export class RemoteTools {
     }
     await source.validate();
     const event = source.turn;
-    if (!options.beforeSubmit && name === "inkbox_email_reply" && event?.kind === "normal" && incoming &&
-        event.replyTarget?.channel === "email" && event.replyTarget.messageId &&
-        typeof args.message_id === "string" && args.message_id.toLowerCase() === event.replyTarget.messageId.toLowerCase()) {
-      return directReply(catalog.remote, sourceHash(event), replyJournal(this.home, event), args, operation, source.validate, ctx.abort);
+    if (
+      !options.beforeSubmit &&
+      name === "inkbox_email_reply" &&
+      event?.kind === "normal" &&
+      incoming &&
+      event.replyTarget?.channel === "email" &&
+      event.replyTarget.messageId &&
+      typeof args.message_id === "string" &&
+      args.message_id.toLowerCase() === event.replyTarget.messageId.toLowerCase()
+    ) {
+      return directReply(
+        catalog.remote,
+        sourceHash(event),
+        replyJournal(this.home, event),
+        args,
+        operation,
+        source.validate,
+        ctx.abort,
+      );
     }
     return catalog.remote.call(name, args, {
       ...options,

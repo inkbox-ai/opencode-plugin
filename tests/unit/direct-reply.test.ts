@@ -8,10 +8,16 @@ import { directReply } from "../../src/terminal-reply.js";
 it("withholds automatic replies after submission and confirms only a successful retry", async () => {
   const home = await mkdtemp(join(tmpdir(), "reply-"));
   try {
-    const remote = new RemoteMcp({ apiKey: "synthetic", baseUrl: "https://example.test", identity: "fixture", journalPath: home });
+    const remote = new RemoteMcp({
+      apiKey: "synthetic",
+      baseUrl: "https://example.test",
+      identity: "fixture",
+      journalPath: home,
+    });
     const source = "a".repeat(64);
     const journal = remote.terminalReplies();
-    const send = (operation: string) => directReply(remote, source, home, { message_id: "parent" }, operation, async () => {});
+    const send = (operation: string) =>
+      directReply(remote, source, home, { message_id: "parent" }, operation, async () => {});
     let outcome = "preflight";
     vi.spyOn(remote, "call").mockImplementation(async (_, __, options) => {
       await options.beforeExecute?.();
