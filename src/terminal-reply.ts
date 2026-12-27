@@ -18,7 +18,7 @@ export function replySource(event: DurableTurn): boolean {
 export function replyJournal(home: string, event: DurableTurn): string {
   return join(home, "remote-replies", hash(event.chatKey));
 }
-const sourceHash = (event: DurableTurn) =>
+export const sourceHash = (event: DurableTurn) =>
   hash([event.replyTarget?.channel, event.replyTarget?.messageId ?? event.id]);
 
 export async function replyState(
@@ -157,4 +157,25 @@ export async function sendTerminalReply(
     if (current?.state === "pending" && !current.submitted) journal.reject(source, operation);
     throw error;
   }
+}
+
+export async function directReply(
+  remote: RemoteMcp, source: string, path: string, args: Record<string, unknown>,
+  operation: string, validate: () => Promise<void>, signal?: AbortSignal,
+): Promise<RemoteToolResult> {
+  const journal = remote.terminalReplies({ journalPath: path });
+  const result = await remote.call("inkbox_email_reply", args, {
+    callIdentity: operation, signal, beforeExecute: validate,
+    beforeSubmit: async () => {
+      await validate();
+      journal.reserve(source, operation, hash(args));
+      journal.markSubmitted(source, operation);
+    },
+  });
+  const receipt = result.structuredContent;
+  if (!result.isError && receipt?.direction === "outbound" && !receipt.is_blocked &&
+      typeof receipt.id === "string" && receipt.id) {
+    journal.accept(source, operation, receipt.id);
+  }
+  return result;
 }
