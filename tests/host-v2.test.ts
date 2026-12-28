@@ -548,7 +548,16 @@ describe("V2 policy handshake", () => {
         },
       },
       session: {
-        get: async () => ({ metadata: { inkboxHost: 1 }, location: { directory: "/fixture" } }),
+        get: async ({ sessionID }: { sessionID: string }) => ({
+          metadata: { inkboxHost: 1 },
+          location: { directory: sessionID === "moved" ? "/other" : "/fixture" },
+          parentID:
+            sessionID === "nested"
+              ? "child"
+              : ["child", "moved"].includes(sessionID)
+                ? "ses_1"
+                : undefined,
+        }),
         hook: async (name: string, fn: typeof context) => {
           if (name === "context") context = fn;
           if (name === "http.request") http = fn;
@@ -604,11 +613,16 @@ describe("V2 policy handshake", () => {
     };
     await expect(request()).resolves.toBe("Bearer synthetic-turn");
     await expect(request("ses_2")).resolves.toBeNull();
+    await expect(request("child")).resolves.toBe("Bearer synthetic-turn");
+    await expect(request("nested")).resolves.toBe("Bearer synthetic-turn");
+    await expect(request("moved")).resolves.toBeNull();
+    await expect(request("child", baseURL, "other")).rejects.toThrow("Unapproved");
     await expect(request("ses_1", "http://127.0.0.1:9023/v1")).rejects.toThrow("Unapproved");
     await expect(request("ses_1", baseURL, "other")).rejects.toThrow("Unapproved");
     await f.methods.releaseModel({ ...policy, messageID: "older" });
     await expect(request()).resolves.toBe("Bearer synthetic-turn");
     await f.methods.releaseModel(policy);
+    await expect(request("child")).resolves.toBeNull();
     await expect(request()).resolves.toBeNull();
   });
 

@@ -194,7 +194,14 @@ export default Plugin.define({
       },
     });
     await ctx.session.hook("http.request", async (event) => {
-      const grant = access.get(event.sessionID);
+      let sessionID: string = event.sessionID;
+      let grant = access.get(sessionID);
+      for (let depth = 0; !grant && access.size && depth < 16; depth++) {
+        const session = await ctx.session.get({ sessionID });
+        if (!session.parentID || session.location.directory !== ctx.location.directory) return;
+        sessionID = session.parentID;
+        grant = access.get(sessionID);
+      }
       if (!grant) return;
       const url = new URL(event.request.url);
       if (
