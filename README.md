@@ -472,7 +472,7 @@ inbound events. What it does:
   `gateway.a2aProgressIntervalSeconds` or
   `INKBOX_A2A_PROGRESS_INTERVAL_SECONDS`; use `0` to disable periodic updates.
   Progress stays in task history and does not start a separate requester turn.
-  The plugin requires `@inkbox/sdk` 0.7.63 or later for caller guards and
+  The plugin requires `@inkbox/sdk` 0.7.67 or later for caller guards and
   stable progress message IDs.
 - **Computer events** (`computer.created`, `started`, `stopped`, `paused`,
   `resumed`, `failed`, `deleted`) for the identity's computers, from a webhook

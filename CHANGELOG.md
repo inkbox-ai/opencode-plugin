@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.37 (unreleased)
+
+Require Inkbox SDK 0.7.67 for consistent SMS consent errors and model selection.
+
 ## 0.2.36 (unreleased)
 
 - Keep the original reply address for reminders scheduled from a direct email. Let subagents use the active parent turn’s model while keeping concurrent sessions separate.
