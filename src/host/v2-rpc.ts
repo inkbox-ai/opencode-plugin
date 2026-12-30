@@ -13,6 +13,14 @@ export const TurnPolicy = z.object({
 });
 export type TurnPolicy = z.infer<typeof TurnPolicy>;
 
+export const ModelAccess = z.object({
+  modelID: z.string().min(1),
+  providerID: z.string().min(1),
+  key: z.string().min(1),
+  baseURL: z.string().regex(/^http:\/\/127\.0\.0\.1:\d+\/v1$/),
+});
+export type ModelAccess = z.infer<typeof ModelAccess>;
+
 export const InkboxHost = Rpc.define({
   id: "inkbox.host",
   events: {},
@@ -28,8 +36,13 @@ export const InkboxHost = Rpc.define({
         tools: z.array(z.string()),
       }),
     },
+    releaseModel: {
+      input: z.object({ sessionID: z.string(), messageID: z.string() }),
+      output: z.object({}),
+    },
     prepare: {
       input: TurnPolicy.extend({
+        modelAccess: ModelAccess.optional(),
         background: z
           .object({
             reference: z.string().min(1),

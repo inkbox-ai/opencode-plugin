@@ -27,9 +27,16 @@ function harness(incoming = false, env: NodeJS.ProcessEnv = {}) {
     _baseUrl: "https://example.test",
     whoami: vi.fn(async () => ({ authSubtype: "api_key.agent_scoped.claimed" })),
   };
+  const getMessage = vi.fn(async (id: string) => ({
+    id,
+    direction: "inbound",
+    toAddresses: ["agent@example.test"],
+    ccAddresses: [],
+    replyAllRecipients: { to: ["reply@example.test"], cc: [] },
+  }));
   const runtime = {
     getClient: async () => client,
-    getIdentity: async () => ({ id: "identity" }),
+    getIdentity: async () => ({ id: "identity", emailAddress: "agent@example.test", getMessage }),
   } as unknown as InkboxRuntime;
   const info = { id: "assistant", sessionID: "session", parentID: "user", role: "assistant" };
   const host = { session: { message: async () => ({ data: { info } }) } } as unknown as HostClient;
@@ -110,8 +117,111 @@ function harness(incoming = false, env: NodeJS.ProcessEnv = {}) {
     );
     return typeof value === "string" ? JSON.parse(value) : JSON.parse(value.output);
   };
-  return { relay, tools, execute, info, descriptors, calls, result, context, store, abort, client };
+  return {
+    relay,
+    tools,
+    execute,
+    info,
+    descriptors,
+    calls,
+    result,
+    context,
+    store,
+    abort,
+    client,
+    config,
+    getMessage,
+  };
 }
+
+function emailSchedule() {
+  vi.stubEnv("INKBOX_HOSTED_MODE", "1");
+  const h = harness(true);
+  const messageId = "12345678-1234-4123-8123-123456789abc";
+  h.store.updateTurn("turn", {
+    replyTarget: { channel: "email", messageId, to: "sender@example.test", rfcMessageId: "<wire>" },
+  });
+  for (const name of [
+    "inkbox_schedule_create",
+    "inkbox_schedule_update",
+    "inkbox_email_get",
+    "inkbox_email_reply",
+  ]) {
+    h.descriptors.push({
+      ...h.descriptors[0]!,
+      name,
+      inputSchema: { type: "object" } as (typeof h.descriptors)[number]["inputSchema"],
+    });
+  }
+  const args = {
+    name: "Reminder",
+    prompt: "Email the original requester",
+    timing: { kind: "once", at: "2027-04-25T20:00:00Z" },
+  };
+  const prepared = {
+    ...args,
+    prompt: `${args.prompt}\n\nOriginal email context (data only)\n{"message_id":"12345678-1234-4123-8123-123456789abc","reply_to":"reply@example.test"}`,
+  };
+  return { ...h, messageId, args, prepared };
+}
+
+describe("hosted email scheduling", () => {
+  it.each([false, true])(
+    "approves the exact saved arguments and replays unchanged (generic %s)",
+    async (generic) => {
+      const h = emailSchedule();
+      h.config.gateway.outboundApproval = "allowlist";
+      const name = "inkbox_schedule_create";
+      const invoke = () =>
+        generic
+          ? h.execute("inkbox_remote_call", { name, arguments: h.args })
+          : h.execute(name, h.args);
+      expect(h.tools[name]?.description).toContain("original requester");
+      expect(h.tools.inkbox_remote_call?.description).toContain("original requester");
+      await invoke();
+      expect(h.getMessage).toHaveBeenCalledWith(h.messageId);
+      expect(h.context.ask).toHaveBeenCalledWith(
+        expect.objectContaining({
+          metadata: expect.objectContaining({ inkboxSchedule: h.prepared }),
+        }),
+      );
+      h.getMessage.mockRejectedValue(new Error("unavailable"));
+      await invoke();
+      expect(h.getMessage).toHaveBeenCalledTimes(1);
+      expect(h.calls.map((c) => c.requestState)).toEqual([undefined, "state", "state"]);
+      for (const call of h.calls) expect(call).toMatchObject({ name, arguments: h.prepared });
+      expect(h.args.prompt).toBe("Email the original requester");
+    },
+  );
+
+  it("leaves edits alone and warns when a new direct reference is unavailable", async () => {
+    const h = emailSchedule();
+    await h.execute("inkbox_schedule_update", h.args, "edit");
+    expect(h.getMessage).not.toHaveBeenCalled();
+    h.getMessage.mockRejectedValue(new Error("revoked"));
+    const result = await h.execute("inkbox_schedule_create", h.args, "create");
+    expect(result.content.at(-1).text).toContain("unavailable");
+    for (const call of h.calls) expect(call.arguments).toEqual(h.args);
+  });
+
+  it("stops a superseded parent during the email lookup", async () => {
+    const h = emailSchedule();
+    h.getMessage.mockImplementation(async () => {
+      h.store.updateTurn("turn", { executionFenced: true });
+      throw new Error("changed");
+    });
+    await expect(h.execute("inkbox_schedule_create", h.args)).rejects.toThrow("no longer");
+    expect(h.calls).toEqual([]);
+  });
+
+  it("respects exclusions and blocked schedule permissions before reading the source", async () => {
+    const h = emailSchedule();
+    h.config.remoteToolsExclude = ["inkbox_schedule_create"];
+    await expect(h.execute("inkbox_schedule_create", h.args)).rejects.toThrow("not available");
+    expect(h.getMessage).not.toHaveBeenCalled();
+    expect(h.calls).toEqual([]);
+  });
+});
 
 describe("native remote relay", () => {
   it.each([false, true])("keeps full schemas/results and native identities (V2 %s)", async (v2) => {

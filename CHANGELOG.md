@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.36 (unreleased)
+
+- Keep the original reply address for reminders scheduled from a direct email. Let subagents use the active parent turn’s model while keeping concurrent sessions separate.
+
 ## 0.2.35 (unreleased)
 
 - Choose sender-only delivery for final email replies with `inkbox_reply_current`. The default remains reply-all.

@@ -10,6 +10,12 @@ import { createStateStore, type DurableTurn, gatewayHome } from "./gateway/state
 import type { HostClient } from "./host/types.js";
 import { approveOutbound, checkOutboundRecipients } from "./permissions.js";
 import {
+  prepareSchedule,
+  requesterGuidance,
+  type ScheduleHints,
+  scheduleResult,
+} from "./schedule-requester.js";
+import {
   directReply,
   messageKey,
   replyJournal,
@@ -68,7 +74,8 @@ const timing = z.object({
 const SCHEDULE_TOOLS = {
   inkbox_schedule_create: {
     description:
-      "Schedule a prompt for this agent to run once, on an interval, or on a cron expression.",
+      "Schedule a prompt for this agent to run once, on an interval, or on a cron expression." +
+      requesterGuidance,
     args: {
       name: z.string().min(1).max(200).describe("Short name shown in the schedule list."),
       prompt: z.string().min(1).max(4096).describe("Instructions the agent runs each time."),
@@ -105,7 +112,13 @@ const SCHEDULE_TOOLS = {
   },
 } satisfies Record<string, Pick<ToolDefinition, "description" | "args">>;
 type Binding = { parentID: string; turn?: DurableTurn; validate(): Promise<void> };
-type Catalog = { remote?: RemoteMcp; tools: RemoteTool[]; held?: boolean };
+type Catalog = {
+  remote?: RemoteMcp;
+  tools: RemoteTool[];
+  held?: boolean;
+  identityId?: string;
+  hints?: ScheduleHints;
+};
 
 export class RemoteTools {
   private readonly nativeCalls = new WeakMap<
@@ -194,7 +207,8 @@ export class RemoteTools {
       },
       inkbox_remote_call: {
         description:
-          "Execute a tool discovered by inkbox_remote_tools using its full JSON arguments. Preserves the native call identity when reconciling an uncertain result.",
+          "Execute a tool discovered by inkbox_remote_tools using its full JSON arguments. Preserves the native call identity when reconciling an uncertain result." +
+          (process.env.INKBOX_HOSTED_MODE === "1" ? requesterGuidance : ""),
         args: { name: z.string(), arguments: z.record(z.string(), z.unknown()) },
         execute: async (args: { name: string; arguments: Record<string, unknown> }, context) => {
           const source = await this.binding(context);
@@ -292,10 +306,13 @@ export class RemoteTools {
       if (turn) {
         const current = state.getTurn(turn.id);
         if (
-          !current ||
-          current.state !== "submitted" ||
+          current?.state !== "submitted" ||
           current.executionFenced ||
           current.ownerId !== turn.ownerId ||
+          current.sessionID !== ctx.sessionID ||
+          current.replyTarget?.messageId !== turn.replyTarget?.messageId ||
+          current.replyTarget?.channel !== turn.replyTarget?.channel ||
+          current.replyTarget?.group !== turn.replyTarget?.group ||
           current.messageID !== parentID
         )
           throw new Error("The incoming message no longer authorizes this tool.");
@@ -330,7 +347,11 @@ export class RemoteTools {
         });
         const tools = await remote.refresh({ signal: ctx.abort });
         const excluded = new Set(this.config.remoteToolsExclude ?? []);
-        return { remote, tools: tools.filter((tool) => !excluded.has(tool.name)) };
+        return {
+          remote,
+          identityId: identity.id,
+          tools: tools.filter((tool) => !excluded.has(tool.name)),
+        };
       })();
       this.catalogs.set(key, pending);
     } else {
@@ -391,6 +412,33 @@ export class RemoteTools {
       source.turn.deliver &&
       source.turn.replyTarget &&
       !source.turn.companion;
+    const target = source.turn?.replyTarget;
+    let missing: boolean | undefined;
+    if (
+      process.env.INKBOX_HOSTED_MODE === "1" &&
+      name === "inkbox_schedule_create" &&
+      target?.channel === "email" &&
+      typeof args.prompt === "string" &&
+      catalog.identityId &&
+      catalog.tools.some((tool) => tool.name === name)
+    ) {
+      const original = structuredClone(args);
+      catalog.hints ??= new Map();
+      const prepared = await prepareSchedule(
+        this.runtime,
+        catalog.identityId,
+        catalog.tools,
+        catalog.hints,
+        operation,
+        args.prompt,
+        incoming && !target.group && !target.companion && !target.companionMode
+          ? target.messageId
+          : undefined,
+      );
+      await source.validate();
+      args = { ...original, prompt: prepared.prompt };
+      missing = prepared.missing;
+    }
     const permission = incoming
       ? this.config.gateway.outboundApproval
       : this.config.outbound.approval;
@@ -408,6 +456,7 @@ export class RemoteTools {
           summary: `Run Inkbox tool ${name}`,
           metadata: {
             inkboxRemoteTool: name,
+            ...(missing !== undefined ? { inkboxSchedule: structuredClone(args) } : {}),
             inkboxReadOnly: catalog.tools.find((tool) => tool.name === name)?.annotations
               ?.readOnlyHint,
           },
@@ -436,12 +485,13 @@ export class RemoteTools {
         ctx.abort,
       );
     }
-    return catalog.remote.call(name, args, {
+    const result = await catalog.remote.call(name, args, {
       ...options,
       callIdentity: options.callIdentity ?? operation,
       beforeExecute: source.validate,
       signal: ctx.abort,
     });
+    return missing === undefined ? result : scheduleResult(result, missing);
   }
 
   close(): void {
